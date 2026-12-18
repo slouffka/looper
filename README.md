@@ -47,14 +47,26 @@ notice, edit matching and errors, structured bash results for codemode (`output`
 ## Install
 
 ```sh
-# single file, global
-cp looper.ts ~/.pi/agent/extensions/looper.ts
+# personal install (clones the repo; looper.ts loads via its pi manifest)
+pi install git:github.com/slouffka/looper
 
-# or per project
-cp looper.ts .pi/extensions/looper.ts
+# project scope (.pi/settings.json, loads after project trust is granted)
+pi install --local git:github.com/slouffka/looper
 
-# or one-off
-pi -e /path/to/looper.ts
+# one-off trial without touching settings
+pi -e git:github.com/slouffka/looper
+```
+
+Manage with `pi list`; update with `pi update git:github.com/slouffka/looper`
+(or `pi update --extensions` for all packages); remove with
+`pi remove git:github.com/slouffka/looper`.
+
+Single-file copy still works:
+
+```sh
+cp looper.ts ~/.pi/agent/extensions/looper.ts   # global
+cp looper.ts .pi/extensions/looper.ts           # per project
+pi -e /path/to/looper.ts                        # one-off
 ```
 
 Tested against Pi 1.10.0 with a smoke suite covering: simple execution, argument aliases,
