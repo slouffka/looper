@@ -8,7 +8,9 @@
  *          SIGKILL for what is left); background jobs keep running. Output goes to a file, not a
  *          pipe, so a chatty background job can neither block the call nor die of SIGPIPE. Output
  *          over LOOPER_MAX_OUTPUT_CHARS (12000) keeps 1/3 head + 2/3 tail on line boundaries, with
- *          the full output saved and a grep/sed hint. Carriage-return progress bars collapse.
+ *          the full output saved and a grep/sed hint. Carriage-return progress bars collapse. While
+ *          the command runs, the file is polled and a throttled rolling tail streams live into the
+ *          TUI via onUpdate snapshots (the returned result replaces them on completion).
  *   read   Pi's read, but an image result names its file.
  *   edit   Pi's multi-edit, but the result shows the changed lines (no bare "success").
  *   write  Pi's write, but the result says what was written.
@@ -43,6 +45,8 @@ const MAX_OUTPUT_CHARS = num("LOOPER_MAX_OUTPUT_CHARS", 12_000);
 const OUTPUT_DIR = process.env.LOOPER_OUTPUT_DIR || "/tmp/looper-output";
 const KILL_GRACE_MS = 2_000;
 const EDIT_SNIPPET_CHARS = 3_000;
+const STREAM_UPDATE_MS = 100; // live-view throttle for bash output, same as Pi's built-in bash
+const STREAM_READ_CHUNK = 1_048_576; // max bytes drained from the output file per poll
 
 const BASH_GUIDELINE = `bash commands are stopped after ${DEFAULT_TIMEOUT_S}s unless a larger timeout (seconds) is passed; long servers/jobs go to the background instead: nohup CMD > /tmp/NAME.log 2>&1 &`;
 
@@ -210,7 +214,10 @@ interface ShellRun {
 	outputFile: string;
 }
 
-async function runShell(command: string, cwd: string, timeoutS: number, abort?: AbortSignal): Promise<ShellRun> {
+/** Live-view callback: receives the CR-collapsed rolling tail of everything written so far. */
+type StreamTail = (tailText: string) => void;
+
+async function runShell(command: string, cwd: string, timeoutS: number, abort?: AbortSignal, onStream?: StreamTail): Promise<ShellRun> {
 	mkdirSync(OUTPUT_DIR, { recursive: true });
 	const outputFile = join(OUTPUT_DIR, `run-${process.pid}-${++runCounter}.log`);
 	const fd = openSync(outputFile, "w");
@@ -239,6 +246,54 @@ async function runShell(command: string, cwd: string, timeoutS: number, abort?: 
 		signal(-pgid, "SIGKILL");
 	};
 	abort?.addEventListener("abort", onAbort, { once: true });
+	// Live view: poll the output file and hand the caller a throttled rolling tail. The reads never
+	// block the child (it writes through its own fd); without a callback this stays a no-op.
+	let streamTimer: ReturnType<typeof setInterval> | undefined;
+	let readFd: number | undefined;
+	if (onStream) {
+		try {
+			const rf = openSync(outputFile, "r");
+			readFd = rf;
+			const decoder = new TextDecoder();
+			let streamed = "";
+			let offset = 0;
+			let dirty = false;
+			let lastEmitAt = 0;
+			streamTimer = setInterval(() => {
+				try {
+					const size = statSync(outputFile).size;
+					if (size > offset) {
+						const want = Math.min(size - offset, STREAM_READ_CHUNK);
+						const chunk = Buffer.alloc(want);
+						let got = 0;
+						while (got < want) {
+							const n = readSync(rf, chunk, got, want - got, offset + got);
+							if (n <= 0) break;
+							got += n;
+						}
+						offset += got;
+						if (got > 0) {
+							streamed += decoder.decode(chunk.subarray(0, got));
+							dirty = true;
+						}
+					}
+					if (streamed.length > MAX_OUTPUT_CHARS * 2) {
+						// rolling tail: keep the newest MAX_OUTPUT_CHARS, drop the partial first line
+						streamed = streamed.slice(-MAX_OUTPUT_CHARS);
+						const nl = streamed.indexOf("\n");
+						if (nl !== -1) streamed = streamed.slice(nl + 1);
+					}
+					if (dirty && Date.now() - lastEmitAt >= STREAM_UPDATE_MS) {
+						dirty = false;
+						lastEmitAt = Date.now();
+						onStream(collapseCarriageReturns(streamed));
+					}
+				} catch {}
+			}, STREAM_UPDATE_MS);
+		} catch {
+			// no live view; the final result is unaffected
+		}
+	}
 	try {
 		const { code, sig } = await done;
 		const size = statSync(outputFile).size;
@@ -267,6 +322,12 @@ async function runShell(command: string, cwd: string, timeoutS: number, abort?: 
 	} finally {
 		clearTimeout(timer);
 		abort?.removeEventListener("abort", onAbort);
+		if (streamTimer) clearInterval(streamTimer);
+		if (readFd !== undefined) {
+			try {
+				closeSync(readFd);
+			} catch {}
+		}
 	}
 }
 
@@ -294,7 +355,7 @@ function bashTool() {
 			if (out && typeof out.timeout === "string" && /^\d+(\.\d+)?$/.test(out.timeout)) out.timeout = Number(out.timeout);
 			return requireArgs("bash", out, { command: "string", timeout: "seconds" }, ["command"]);
 		},
-		async execute(_id: string, params: { command: string; timeout?: number }, abort: AbortSignal | undefined, _onUpdate: unknown, ctx: { cwd?: string } | undefined) {
+		async execute(_id: string, params: { command: string; timeout?: number }, abort: AbortSignal | undefined, onUpdate: ((update: { content: Array<{ type: "text"; text: string }>; details?: Record<string, unknown> }) => void) | undefined, ctx: { cwd?: string } | undefined) {
 			const requested = params.timeout;
 			if (requested !== undefined && (!Number.isFinite(requested) || requested <= 0)) {
 				throw new Error(`Invalid timeout ${requested}: give a positive number of seconds (default ${DEFAULT_TIMEOUT_S}, max ${MAX_TIMEOUT_S}).`);
@@ -302,7 +363,14 @@ function bashTool() {
 			const timeoutS = Math.min(requested ?? DEFAULT_TIMEOUT_S, MAX_TIMEOUT_S);
 			const cwd = ctx?.cwd || process.cwd();
 			if (!existsSync(cwd)) throw new Error(`Working directory does not exist: ${cwd}`);
-			const run = await runShell(params.command, cwd, timeoutS, abort);
+			// Live view while the command runs, same contract as Pi's built-in bash: prime with an
+			// empty partial, push throttled rolling-tail snapshots; the returned result replaces them.
+			let onStream: StreamTail | undefined;
+			if (onUpdate) {
+				onUpdate({ content: [], details: undefined });
+				onStream = (tailText) => onUpdate({ content: [{ type: "text", text: tailText }], details: { streaming: true } });
+			}
+			const run = await runShell(params.command, cwd, timeoutS, abort, onStream);
 			let fullPath: string | undefined;
 			let output = collapseCarriageReturns(run.output);
 			if (output.length > MAX_OUTPUT_CHARS) {

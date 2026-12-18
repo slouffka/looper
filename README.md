@@ -25,6 +25,7 @@ Oppi replaces Pi's whole system prompt and ships for Pi 1.2.0. Looper keeps Pi 1
 | `bash` timeout kill | Only the foreground is stopped: SIGINT to the process group (background jobs ignore it), then SIGKILL for what is left. Background jobs keep running — verified: a background job appended 5/5 ticks after a timed-out call. |
 | `bash` output plumbing | stdout/stderr go to a file, not a pipe: a chatty background job can neither block the call nor die of SIGPIPE. |
 | `bash` output shaping | Output over 12 000 chars (`LOOPER_MAX_OUTPUT_CHARS`) keeps 1/3 head + 2/3 tail, cut on line boundaries, with counts, the saved full-output path, and `grep -n` / `sed -n` hints. Carriage-return progress bars collapse to their last frame. |
+| `bash` live output | While the command runs, a rolling tail of its output streams into the TUI (throttled snapshots of the output file, progress bars collapsed); the returned result replaces it on completion. |
 | `bash` results | Timeout/exit notes tell the model what happened and how to recover (larger `timeout`, or `nohup CMD > /tmp/NAME.log 2>&1 &`). Runs ≥ 30 s report their duration. |
 | `read` | Pi's read, but an image result names its file (`Image /app/chart.png [image/png]` instead of `Read image file [image/png]`). |
 | `edit` | Pi's multi-edit, but the result shows the changed lines (diff capped at 3 000 chars) instead of a bare "Successfully replaced" — fewer re-reads. |
@@ -69,14 +70,18 @@ cp looper.ts .pi/extensions/looper.ts           # per project
 pi -e /path/to/looper.ts                        # one-off
 ```
 
-Tested against Pi 1.10.0 with a smoke suite covering: simple execution, argument aliases,
-missing-argument errors, timeout behavior, background-job survival across a timed-out call,
-progress-bar collapsing, head+tail truncation, edit diff output, write reporting.
+## Tests
+
+`bun test` runs `test/looper.test.ts` — no model, network, or Pi install needed (Pi's host imports
+are mocked; the bash tool itself runs for real). Coverage: argument aliases and missing-argument
+errors, exit codes, timeout and abort behavior, background-job survival across a timed-out call
+(Linux), progress-bar collapsing, head+tail truncation with full-output snapshot, live streaming
+updates, edit diff output, write reporting, and prompt guideline injection.
+
+Also verified end-to-end against Pi 1.10.0 (`pi -e ./looper.ts --mode json`): partial
+`tool_execution_update` events stream while a command runs, and the final result is unchanged.
 
 ## Known limitations
 
-- The custom `bash` tool does not stream output live into the TUI (same tradeoff oppi made):
-  the result arrives in full when the command finishes. A live log tail could be added via
-  `onUpdate` polling the output file.
 - Background-job detection (SIGINT-ignored processes) is Linux-only (`/proc`); elsewhere the
   fallback kills the group as Pi's built-in bash does.
