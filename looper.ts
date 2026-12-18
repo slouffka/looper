@@ -236,7 +236,24 @@ const procState = (pid: number) => procStatFields(pid)?.[0];
 
 function procStartTick(pid: number): number | undefined {
 	const fields = procStatFields(pid);
-	return fields ? Number(fields[19]) : undefined;
+	const tick = fields ? Number(fields[19]) : NaN;
+	return Number.isFinite(tick) ? tick : undefined;
+}
+
+/** Kernel USER_HZ (starttime ticks per second): this process's starttime ticks divided by how long ago it started, measured in seconds since boot. */
+let userHz = 0;
+function procHz(): number {
+	if (!userHz) {
+		try {
+			const tick = procStartTick(process.pid);
+			const atStart = parseFloat(readFileSync("/proc/uptime", "utf8")) - process.uptime();
+			const hz = tick !== undefined && atStart > 0 ? tick / atStart : 0;
+			userHz = hz >= 1 ? Math.round(hz) : 100; // CONFIG_HZ is a round number (100/250/300/1000)
+		} catch {
+			userHz = 100;
+		}
+	}
+	return userHz;
 }
 
 function procCmdline(pid: number): string {
@@ -288,7 +305,7 @@ function registerBgSurvivors(pgid: number): BgJob[] {
 			if (state === undefined || state === "Z" || !isBackgroundJob(pid)) continue;
 			const tick = procStartTick(pid);
 			if (tick === undefined) continue;
-			fresh.push({ pid, pgid, cmd: procCmdline(pid), startedTick: tick, startedAtMs: bootMs + tick * 10 });
+			fresh.push({ pid, pgid, cmd: procCmdline(pid), startedTick: tick, startedAtMs: bootMs + (tick / procHz()) * 1000 });
 		}
 		if (fresh.length) saveBgJobs([...existing, ...fresh]);
 	} catch {}
@@ -638,7 +655,7 @@ export default function looper(pi: ExtensionAPI) {
 				refreshStatus();
 				return;
 			}
-			const describe = (job: BgJob) => `pid ${job.pid}${job.cmd ? ` (${job.cmd.slice(0, 40)})` : ""}`;
+			const jobDesc = (job: BgJob) => `pid ${job.pid}${job.cmd ? ` (${job.cmd.slice(0, 40)})` : ""}`;
 			for (const job of selected) signal(job.pid, "SIGTERM");
 			const deadline = Date.now() + KILL_GRACE_MS;
 			while (Date.now() < deadline && selected.some((job) => LINUX_PROC && existsSync(`/proc/${job.pid}`))) {
@@ -647,7 +664,7 @@ export default function looper(pi: ExtensionAPI) {
 			for (const job of selected) if (LINUX_PROC && existsSync(`/proc/${job.pid}`)) signal(job.pid, "SIGKILL");
 			await new Promise((r) => setTimeout(r, 300)); // let the kernel reap before pruning
 			saveBgJobs(loadBgJobs().filter((job) => !selected.includes(job)));
-			notify(`Stopped ${selected.length} background job(s): ${selected.map(describe).join(", ")}.`, "info");
+			notify(`Stopped ${selected.length} background job(s): ${selected.map(jobDesc).join(", ")}.`, "info");
 			refreshStatus();
 		},
 	});
