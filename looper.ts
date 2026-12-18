@@ -14,9 +14,10 @@
  *   write  Pi's write, but the result says what was written.
  *   all    common argument aliases (file_path, cmd, old_string, timeoutSeconds, ...) are accepted;
  *          a missing argument is reported with every parameter the tool takes.
- *   prompt Pi's system prompt is kept (cache-friendly); three rule bullets are appended via
+ *   prompt Pi's system prompt is kept (cache-friendly); four rule bullets are appended via
  *          systemPromptOptions.promptGuidelines: facts-over-assumptions, background-job pattern,
- *          and "low-risk reversible choice -> proceed and report" for autonomous stretches.
+ *          "low-risk reversible choice -> proceed and report" for autonomous stretches, and a
+ *          guardrail: never commit known-broken code; reverting is not a substitute for fixing.
  *
  * Settings (environment): LOOPER_BASH_TIMEOUT (seconds, default 300),
  * LOOPER_MAX_OUTPUT_CHARS (default 12000), LOOPER_OUTPUT_DIR (default /tmp/looper-output).
@@ -53,6 +54,7 @@ const LOOPER_GUIDELINES = [
 	"Prefer the facts the task and its files give you (dates, versions, paths, data) over your own assumptions.",
 	"Start servers and long jobs in the background: nohup CMD > /tmp/NAME.log 2>&1 & . They keep running after the call returns.",
 	"When a choice is low-risk and reversible, pick the sound option, proceed, and report it in the summary instead of stopping to ask.",
+	"Never commit code you know to be broken: fix it or roll it back first; a commit is not a checkpoint for broken work, and reverting is not a substitute for fixing a failure you introduced.",
 ];
 
 // ---------------------------------------------------------------------------------------------

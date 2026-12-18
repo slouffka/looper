@@ -15,7 +15,7 @@ trajectories, as published by Hugging Face in [oppi](https://github.com/huggingf
 tuned for an **interactive + autonomous** workflow instead of leaderboard runs.
 
 Oppi replaces Pi's whole system prompt and ships for Pi 1.2.0. Looper keeps Pi 1.10's prompt
-(cache-friendly, works interactively) and only replaces the tools, adding three prompt guidelines.
+(cache-friendly, works interactively) and only replaces the tools, adding four prompt guidelines.
 
 ## What looper changes
 
@@ -30,7 +30,7 @@ Oppi replaces Pi's whole system prompt and ships for Pi 1.2.0. Looper keeps Pi 1
 | `edit` | Pi's multi-edit, but the result shows the changed lines (diff capped at 3 000 chars) instead of a bare "Successfully replaced" — fewer re-reads. |
 | `write` | The result reports lines and bytes written. |
 | arguments | Common aliases are accepted (`cmd`, `script`, `file_path`, `filename`, `old_string`, `new_string`, `timeoutSeconds`, `contents`, ...). A missing required argument fails with a message listing **every** parameter the tool takes. |
-| system prompt | Kept as Pi's. Three guidelines are appended: prefer task/file facts over assumptions; start long jobs with `nohup ... &`; for low-risk reversible choices, proceed and report instead of stopping to ask. |
+| system prompt | Kept as Pi's. Four guidelines are appended: prefer task/file facts over assumptions; start long jobs with `nohup ... &`; for low-risk reversible choices, proceed and report instead of stopping to ask; never commit known-broken code — a commit is not a checkpoint for broken work, and reverting is not a substitute for fixing. |
 
 Kept from Pi: reasoning replay, sessions, compaction, the read tool's limits and its text-only
 notice, edit matching and errors, structured bash results for codemode (`output`, `exit_code`,
