@@ -1,6 +1,8 @@
 # Looper
 
-![looper](assets/looper.jpeg)
+<p align="center">
+  <img src="assets/looper.jpeg" alt="looper" width="256">
+</p>
 
 > **Experimental.** This extension replaces Pi's core tools (`bash`, `read`, `edit`, `write`)
 > and appends prompt guidelines, so it can change agent behavior in ways that are not fully
