@@ -52,7 +52,7 @@ const EDIT_SNIPPET_CHARS = 3_000;
 const STREAM_UPDATE_MS = 100; // live-view throttle for bash output, same as Pi's built-in bash
 const STREAM_READ_CHUNK = 1_048_576; // max bytes drained from the output file per poll
 const BG_DIR = process.env.LOOPER_BG_DIR || "/tmp/looper-bg";
-const BG_FILE = join(BG_DIR, "jobs.json");
+const bgJobFile = (pid: number) => join(BG_DIR, `job-${pid}.json`);
 const LINUX_PROC = existsSync("/proc/self/stat");
 
 const BASH_GUIDELINE = `bash commands are stopped after ${DEFAULT_TIMEOUT_S}s unless a larger timeout (seconds) is passed; long servers/jobs go to the background instead: nohup CMD > /tmp/NAME.log 2>&1 &`;
@@ -258,37 +258,55 @@ function procHz(): number {
 
 function procCmdline(pid: number): string {
 	try {
-		return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean).join(" ");
+		return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean).join(" ").replace(/[\r\n\t]+/g, " ").trim();
 	} catch {
 		return "";
 	}
 }
 
+/** One JSON file per job (job-<pid>.json): concurrent pi sessions never overwrite each other's entries. */
 export function loadBgJobs(): BgJob[] {
 	try {
-		const jobs = JSON.parse(readFileSync(BG_FILE, "utf8"));
-		return Array.isArray(jobs) ? jobs : [];
+		unlinkSync(join(BG_DIR, "jobs.json")); // legacy single-file registry from before per-pid files
+	} catch {}
+	const jobs: BgJob[] = [];
+	let entries: string[] = [];
+	try {
+		entries = readdirSync(BG_DIR);
 	} catch {
-		return [];
+		return jobs;
 	}
+	for (const entry of entries) {
+		if (!/^job-\d+\.json$/.test(entry)) continue;
+		try {
+			const job = JSON.parse(readFileSync(join(BG_DIR, entry), "utf8"));
+			if (job && typeof job.pid === "number") jobs.push(job);
+		} catch {}
+	}
+	return jobs.sort((a, b) => a.startedAtMs - b.startedAtMs); // oldest first: stable #id numbering
 }
 
-function saveBgJobs(jobs: BgJob[]): void {
+function addBgJob(job: BgJob): void {
 	try {
 		mkdirSync(BG_DIR, { recursive: true });
-		writeFileSync(BG_FILE, JSON.stringify(jobs, null, 2));
+		writeFileSync(bgJobFile(job.pid), JSON.stringify(job, null, 2));
+	} catch {}
+}
+
+function removeBgJob(pid: number): void {
+	try {
+		unlinkSync(bgJobFile(pid));
 	} catch {}
 }
 
 /** Drop entries whose process is gone or a zombie, or whose pid was reused (starttime must match). */
 function pruneBgJobs(): BgJob[] {
-	const jobs = loadBgJobs();
-	const alive = jobs.filter((job) => {
+	return loadBgJobs().filter((job) => {
 		const state = procState(job.pid);
-		return state !== undefined && state !== "Z" && procStartTick(job.pid) === job.startedTick;
+		const alive = state !== undefined && state !== "Z" && procStartTick(job.pid) === job.startedTick;
+		if (!alive) removeBgJob(job.pid);
+		return alive;
 	});
-	if (alive.length !== jobs.length) saveBgJobs(alive);
-	return alive;
 }
 
 /** Register the call's surviving SIGINT-ignoring group members as background jobs. Linux only. */
@@ -296,18 +314,18 @@ function registerBgSurvivors(pgid: number): BgJob[] {
 	if (!LINUX_PROC) return [];
 	const fresh: BgJob[] = [];
 	try {
-		const existing = loadBgJobs();
-		const known = new Set(existing.map((job) => job.pid));
+		const known = new Map(loadBgJobs().map((job) => [job.pid, job.startedTick]));
 		const bootMs = Date.now() - parseFloat(readFileSync("/proc/uptime", "utf8")) * 1000;
 		for (const pid of groupMembers(pgid)) {
-			if (known.has(pid)) continue;
 			const state = procState(pid);
 			if (state === undefined || state === "Z" || !isBackgroundJob(pid)) continue;
 			const tick = procStartTick(pid);
 			if (tick === undefined) continue;
-			fresh.push({ pid, pgid, cmd: procCmdline(pid), startedTick: tick, startedAtMs: bootMs + (tick / procHz()) * 1000 });
+			if (known.get(pid) === tick) continue; // already registered; a reused pid gets a fresh entry
+			const job: BgJob = { pid, pgid, cmd: procCmdline(pid), startedTick: tick, startedAtMs: bootMs + (tick / procHz()) * 1000 };
+			fresh.push(job);
+			addBgJob(job);
 		}
-		if (fresh.length) saveBgJobs([...existing, ...fresh]);
 	} catch {}
 	return fresh;
 }
@@ -662,8 +680,8 @@ export default function looper(pi: ExtensionAPI) {
 				await new Promise((r) => setTimeout(r, 50));
 			}
 			for (const job of selected) if (LINUX_PROC && existsSync(`/proc/${job.pid}`)) signal(job.pid, "SIGKILL");
-			await new Promise((r) => setTimeout(r, 300)); // let the kernel reap before pruning
-			saveBgJobs(loadBgJobs().filter((job) => !selected.includes(job)));
+			for (const job of selected) removeBgJob(job.pid);
+			await new Promise((r) => setTimeout(r, 300)); // let the kernel reap before the next prune
 			notify(`Stopped ${selected.length} background job(s): ${selected.map(jobDesc).join(", ")}.`, "info");
 			refreshStatus();
 		},

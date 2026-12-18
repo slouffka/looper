@@ -45,7 +45,7 @@ notice, edit matching and errors, structured bash results for codemode (`output`
 | `LOOPER_BASH_TIMEOUT` | `300` | Default bash timeout in seconds (max 24 h per call). |
 | `LOOPER_MAX_OUTPUT_CHARS` | `12000` | Output length before head+tail truncation kicks in. |
 | `LOOPER_OUTPUT_DIR` | `/tmp/looper-output` | Where full command output is saved. |
-| `LOOPER_BG_DIR` | `/tmp/looper-bg` | Where the background-job registry (`jobs.json`) lives. |
+| `LOOPER_BG_DIR` | `/tmp/looper-bg` | Where background jobs are registered — one JSON file per job (`job-<pid>.json`), safe across concurrent pi sessions. |
 
 ## Install
 
@@ -87,7 +87,9 @@ Also verified end-to-end against Pi 1.10.0 (`pi -e ./looper.ts --mode json`): pa
 
 Jobs started with `&` that outlive their bash call are no longer silent. On Linux each call's process
 group is scanned when the call ends; survivors that ignore SIGINT (what bash gives async jobs) are
-registered in `LOOPER_BG_DIR/jobs.json`. They become visible three ways:
+registered under `LOOPER_BG_DIR` — one JSON file per job, so several pi sessions at once never
+overwrite each other: a dev server left by a paused project stays visible (and killable) from your
+other sessions. They become visible three ways:
 
 - the footer shows a counter (`bg jobs: 2 — /looper-jobs`) while any are registered;
 - the tool result that left them names each pid and command;

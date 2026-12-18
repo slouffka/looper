@@ -330,7 +330,7 @@ describe.skipIf(process.platform !== "linux")("background jobs", () => {
 		let ghost = 999_999;
 		while (existsSync(`/proc/${ghost}`)) ghost -= 1;
 		mkdirSync(join(sandbox, "bg"), { recursive: true });
-		writeFileSync(join(sandbox, "bg", "jobs.json"), JSON.stringify([{ pid: ghost, pgid: ghost, cmd: "ghost-process", startedTick: 12345, startedAtMs: Date.now() }]));
+		writeFileSync(join(sandbox, "bg", `job-${ghost}.json`), JSON.stringify({ pid: ghost, pgid: ghost, cmd: "ghost-process", startedTick: 12345, startedAtMs: Date.now() }));
 		const notes: string[] = [];
 		await commands["looper-jobs"].handler("", { ui: fakeUi(notes) });
 		expect(notes.join("\n")).not.toContain("ghost-process");
@@ -341,4 +341,35 @@ describe.skipIf(process.platform !== "linux")("background jobs", () => {
 		await commands["looper-jobs"].handler("kill 424242", { ui: fakeUi(notes) });
 		expect(notes.join(" ")).toContain("No background job matches");
 	});
+
+	test("timed-out call still registers and reports its background jobs", async () => {
+		const before = new Set(loadBgJobs().map((job) => job.pid));
+		const res = await runBash("(sleep 30) & sleep 10", { timeout: 1 });
+		expect(res.details.timedOut).toBe(true);
+		const text: string = res.content[0].text;
+		expect(text).toContain("[timed out after 1.0s");
+		expect(text).toContain("background job(s) running"); // both notes present
+		const fresh = loadBgJobs().filter((job) => !before.has(job.pid));
+		expect(fresh.length).toBeGreaterThanOrEqual(1);
+		for (const job of fresh) await commands["looper-jobs"].handler(`kill ${job.pid}`, { ui: fakeUi([]) });
+	}, 20_000);
+
+	test("argument completion offers kill, list ids and pids", async () => {
+		const before = new Set(loadBgJobs().map((job) => job.pid));
+		await runBash("(sleep 30) & true");
+		const job = loadBgJobs().find((entry) => !before.has(entry.pid));
+		expect(job).toBeDefined();
+		const completions = commands["looper-jobs"].getArgumentCompletions;
+		expect(completions("k").map((item: any) => item.value)).toContain("kill");
+		expect(completions("").map((item: any) => item.value)).toContain(String(job!.pid));
+		expect(completions("1").map((item: any) => item.value)).toContain("1"); // id #1 is always offered
+	}, 20_000);
+
+	test("registered command lines stay single-line", async () => {
+		const before = new Set(loadBgJobs().map((job) => job.pid));
+		await runBash("(sleep 30) &\necho done"); // multi-line script: the subshell inherits it in its cmdline
+		const fresh = loadBgJobs().filter((job) => !before.has(job.pid));
+		expect(fresh.length).toBeGreaterThanOrEqual(1);
+		for (const job of fresh) expect(job.cmd).not.toMatch(/[\r\n]/);
+	}, 15_000);
 });
