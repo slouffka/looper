@@ -1,4 +1,11 @@
-# looper
+# Looper
+
+![looper](assets/looper.jpeg)
+
+> **Experimental.** This extension replaces Pi's core tools (`bash`, `read`, `edit`, `write`)
+> and appends prompt guidelines, so it can change agent behavior in ways that are not fully
+> predictable. Stable operation is **not guaranteed** — test it in a disposable project first,
+> and remove the extension if the agent misbehaves.
 
 A hardening layer for Pi's four core tools (`bash`, `read`, `edit`, `write`), built from the
 findings in the [Harness Leaderboard](https://huggingface.co/spaces/harness-hub/harness-leaderboard)
