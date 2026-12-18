@@ -41,7 +41,7 @@ mock.module("typebox", () => ({ Type: typeStub }));
 
 // Isolate the registry/output dirs before looper.ts reads them at import time.
 const sandbox = mkdtempSync(join(tmpdir(), "looper-test-"));
-process.env.LOOPER_BG_DIR = join(sandbox, "bg");
+process.env.LOOPER_JOBS_DIR = join(sandbox, "jobs");
 process.env.LOOPER_OUTPUT_DIR = join(sandbox, "output");
 
 const { default: looper, collapseCarriageReturns, truncateMiddle, loadBgJobs } = await import("../looper");
@@ -299,10 +299,10 @@ describe.skipIf(process.platform !== "linux")("background jobs", () => {
 		const seen: string[] = [];
 		const ctx = { cwd: workdir, ui: { setStatus: (key: string, text: string | undefined) => seen.push(`${key}=${text ?? "<cleared>"}`) } };
 		await tools.bash.execute("id1", { command: "(sleep 30) & true" }, undefined, undefined, ctx);
-		expect(seen.some((entry) => entry.startsWith("looper-bg=bg jobs:"))).toBe(true);
+		expect(seen.some((entry) => entry.startsWith("looper-jobs=bg jobs:"))).toBe(true);
 		await commands["looper-jobs"].handler("kill all", { ui: fakeUi([]) });
 		await tools.bash.execute("id2", { command: "true" }, undefined, undefined, ctx);
-		expect(seen.some((entry) => entry === "looper-bg=<cleared>")).toBe(true);
+		expect(seen.some((entry) => entry === "looper-jobs=<cleared>")).toBe(true);
 	}, 20_000);
 
 	test("/looper-jobs lists jobs and kills by pid", async () => {
@@ -312,11 +312,13 @@ describe.skipIf(process.platform !== "linux")("background jobs", () => {
 		await runBash("(sleep 30) & true");
 		const target = loadBgJobs().find((job) => !before.has(job.pid));
 		expect(target).toBeDefined();
+		expect(target!.ownerPid).toBe(process.pid); // registered by this very pi instance
 		notes.length = 0;
 		await commands["looper-jobs"].handler("", ctx);
 		const listing = notes.join("\n");
 		expect(listing).toContain(`pid ${target!.pid}`);
 		expect(listing).toContain("#1");
+		expect(listing).toContain("owner this session");
 		notes.length = 0;
 		await commands["looper-jobs"].handler(`kill ${target!.pid}`, ctx);
 		expect(notes.join(" ")).toContain("Stopped");
@@ -329,8 +331,8 @@ describe.skipIf(process.platform !== "linux")("background jobs", () => {
 	test("dead entries are pruned from listings", async () => {
 		let ghost = 999_999;
 		while (existsSync(`/proc/${ghost}`)) ghost -= 1;
-		mkdirSync(join(sandbox, "bg"), { recursive: true });
-		writeFileSync(join(sandbox, "bg", `job-${ghost}.json`), JSON.stringify({ pid: ghost, pgid: ghost, cmd: "ghost-process", startedTick: 12345, startedAtMs: Date.now() }));
+		mkdirSync(join(sandbox, "jobs"), { recursive: true });
+		writeFileSync(join(sandbox, "jobs", `job-${ghost}.json`), JSON.stringify({ pid: ghost, pgid: ghost, cmd: "ghost-process", startedTick: 12345, startedAtMs: Date.now() }));
 		const notes: string[] = [];
 		await commands["looper-jobs"].handler("", { ui: fakeUi(notes) });
 		expect(notes.join("\n")).not.toContain("ghost-process");

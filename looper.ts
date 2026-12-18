@@ -17,7 +17,7 @@
  *   all    common argument aliases (file_path, cmd, old_string, timeoutSeconds, ...) are accepted;
  *          a missing argument is reported with every parameter the tool takes.
  *   bg     when a call ends, its process group is scanned (Linux /proc): survivors that ignore
- *          SIGINT are background jobs — registered under LOOPER_BG_DIR, counted in the footer, and
+ *          SIGINT are background jobs — registered under LOOPER_JOBS_DIR, counted in the footer, and
  *          named in the result; /looper-jobs lists and stops them.
  *   prompt Pi's system prompt is kept (cache-friendly); four rule bullets are appended via
  *          systemPromptOptions.promptGuidelines: facts-over-assumptions, background-job pattern,
@@ -26,7 +26,7 @@
  *
  * Settings (environment): LOOPER_BASH_TIMEOUT (seconds, default 300),
  * LOOPER_MAX_OUTPUT_CHARS (default 12000), LOOPER_OUTPUT_DIR (default /tmp/looper-output),
- * LOOPER_BG_DIR (default /tmp/looper-bg).
+ * LOOPER_JOBS_DIR (default /tmp/looper-jobs).
  */
 import { spawn, spawnSync } from "node:child_process";
 import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
@@ -51,8 +51,8 @@ const KILL_GRACE_MS = 2_000;
 const EDIT_SNIPPET_CHARS = 3_000;
 const STREAM_UPDATE_MS = 100; // live-view throttle for bash output, same as Pi's built-in bash
 const STREAM_READ_CHUNK = 1_048_576; // max bytes drained from the output file per poll
-const BG_DIR = process.env.LOOPER_BG_DIR || "/tmp/looper-bg";
-const bgJobFile = (pid: number) => join(BG_DIR, `job-${pid}.json`);
+const JOBS_DIR = process.env.LOOPER_JOBS_DIR || "/tmp/looper-jobs";
+const bgJobFile = (pid: number) => join(JOBS_DIR, `job-${pid}.json`);
 const LINUX_PROC = existsSync("/proc/self/stat");
 
 const BASH_GUIDELINE = `bash commands are stopped after ${DEFAULT_TIMEOUT_S}s unless a larger timeout (seconds) is passed; long servers/jobs go to the background instead: nohup CMD > /tmp/NAME.log 2>&1 &`;
@@ -217,6 +217,7 @@ async function stopForeground(pgid: number, exited: () => boolean): Promise<void
 interface BgJob {
 	pid: number;
 	pgid: number;
+	ownerPid?: number; // pi instance that registered this job (absent in pre-ownerPid entries)
 	cmd: string;
 	startedTick: number; // /proc starttime — guards against pid reuse
 	startedAtMs: number; // approx wall-clock start, for "up ~Xs" display
@@ -266,20 +267,17 @@ function procCmdline(pid: number): string {
 
 /** One JSON file per job (job-<pid>.json): concurrent pi sessions never overwrite each other's entries. */
 export function loadBgJobs(): BgJob[] {
-	try {
-		unlinkSync(join(BG_DIR, "jobs.json")); // legacy single-file registry from before per-pid files
-	} catch {}
 	const jobs: BgJob[] = [];
 	let entries: string[] = [];
 	try {
-		entries = readdirSync(BG_DIR);
+		entries = readdirSync(JOBS_DIR);
 	} catch {
 		return jobs;
 	}
 	for (const entry of entries) {
 		if (!/^job-\d+\.json$/.test(entry)) continue;
 		try {
-			const job = JSON.parse(readFileSync(join(BG_DIR, entry), "utf8"));
+			const job = JSON.parse(readFileSync(join(JOBS_DIR, entry), "utf8"));
 			if (job && typeof job.pid === "number") jobs.push(job);
 		} catch {}
 	}
@@ -288,7 +286,7 @@ export function loadBgJobs(): BgJob[] {
 
 function addBgJob(job: BgJob): void {
 	try {
-		mkdirSync(BG_DIR, { recursive: true });
+		mkdirSync(JOBS_DIR, { recursive: true });
 		writeFileSync(bgJobFile(job.pid), JSON.stringify(job, null, 2));
 	} catch {}
 }
@@ -322,7 +320,7 @@ function registerBgSurvivors(pgid: number): BgJob[] {
 			const tick = procStartTick(pid);
 			if (tick === undefined) continue;
 			if (known.get(pid) === tick) continue; // already registered; a reused pid gets a fresh entry
-			const job: BgJob = { pid, pgid, cmd: procCmdline(pid), startedTick: tick, startedAtMs: bootMs + (tick / procHz()) * 1000 };
+			const job: BgJob = { pid, pgid, ownerPid: process.pid, cmd: procCmdline(pid), startedTick: tick, startedAtMs: bootMs + (tick / procHz()) * 1000 };
 			fresh.push(job);
 			addBgJob(job);
 		}
@@ -527,7 +525,7 @@ function bashTool() {
 				);
 			}
 			const bgTotal = pruneBgJobs().length;
-			ctx?.ui?.setStatus?.("looper-bg", bgTotal > 0 ? `bg jobs: ${bgTotal} — /looper-jobs` : undefined);
+			ctx?.ui?.setStatus?.("looper-jobs", bgTotal > 0 ? `bg jobs: ${bgTotal} — /looper-jobs` : undefined);
 			const body = output.trim() === "" ? "(no output)" : output.replace(/\n+$/, "");
 			const text = notes.length ? `${body}\n${notes.join(" ")}` : body;
 			return {
@@ -637,9 +635,10 @@ export default function looper(pi: ExtensionAPI) {
 			const notify = (message: string, type: "info" | "warning" | "error" = "info") => {
 				if (typeof ui?.notify === "function") ui.notify(message, type);
 			};
+			const ownerLabel = (job: BgJob) => (job.ownerPid === process.pid ? "this session" : job.ownerPid !== undefined ? `pi ${job.ownerPid}` : "?");
 			const refreshStatus = () => {
 				const total = pruneBgJobs().length;
-				if (typeof ui?.setStatus === "function") ui.setStatus("looper-bg", total > 0 ? `bg jobs: ${total} — /looper-jobs` : undefined);
+				if (typeof ui?.setStatus === "function") ui.setStatus("looper-jobs", total > 0 ? `bg jobs: ${total} — /looper-jobs` : undefined);
 			};
 			const parts = args.trim().split(/\s+/).filter(Boolean);
 			if (parts[0] !== "kill") {
@@ -647,7 +646,7 @@ export default function looper(pi: ExtensionAPI) {
 				if (!jobs.length) notify("No background jobs running.", "info");
 				else
 					notify(
-						jobs.map((job, i) => `#${i + 1}  pid ${job.pid}  up ~${formatSeconds((Date.now() - job.startedAtMs) / 1000)}  ${job.cmd || "(unknown command)"}`).join("\n") +
+						jobs.map((job, i) => `#${i + 1}  pid ${job.pid}  owner ${ownerLabel(job)}  up ~${formatSeconds((Date.now() - job.startedAtMs) / 1000)}  ${job.cmd || "(unknown command)"}`).join("\n") +
 							`\nStop with: /looper-jobs kill <id|pid>   (or: /looper-jobs kill all)`,
 					"info",
 				);
