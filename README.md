@@ -26,6 +26,7 @@ Oppi replaces Pi's whole system prompt and ships for Pi 1.2.0. Looper keeps Pi 1
 | `bash` output plumbing | stdout/stderr go to a file, not a pipe: a chatty background job can neither block the call nor die of SIGPIPE. |
 | `bash` output shaping | Output over 12 000 chars (`LOOPER_MAX_OUTPUT_CHARS`) keeps 1/3 head + 2/3 tail, cut on line boundaries, with counts, the saved full-output path, and `grep -n` / `sed -n` hints. Carriage-return progress bars collapse to their last frame. |
 | `bash` live output | While the command runs, a rolling tail of its output streams into the TUI (throttled snapshots of the output file, progress bars collapsed); the returned result replaces it on completion. |
+| background jobs visible | When a call ends, its process group is scanned (Linux `/proc`): survivors that ignore SIGINT are registered under `LOOPER_BG_DIR`, counted in the footer (`bg jobs: N — /looper-jobs`), and named in the result. `/looper-jobs` lists them; `kill <id\|pid>` or `kill all` stops them. |
 | `bash` results | Timeout/exit notes tell the model what happened and how to recover (larger `timeout`, or `nohup CMD > /tmp/NAME.log 2>&1 &`). Runs ≥ 30 s report their duration. |
 | `read` | Pi's read, but an image result names its file (`Image /app/chart.png [image/png]` instead of `Read image file [image/png]`). |
 | `edit` | Pi's multi-edit, but the result shows the changed lines (diff capped at 3 000 chars) instead of a bare "Successfully replaced" — fewer re-reads. |
@@ -44,6 +45,7 @@ notice, edit matching and errors, structured bash results for codemode (`output`
 | `LOOPER_BASH_TIMEOUT` | `300` | Default bash timeout in seconds (max 24 h per call). |
 | `LOOPER_MAX_OUTPUT_CHARS` | `12000` | Output length before head+tail truncation kicks in. |
 | `LOOPER_OUTPUT_DIR` | `/tmp/looper-output` | Where full command output is saved. |
+| `LOOPER_BG_DIR` | `/tmp/looper-bg` | Where the background-job registry (`jobs.json`) lives. |
 
 ## Install
 
@@ -81,7 +83,29 @@ updates, edit diff output, write reporting, and prompt guideline injection.
 Also verified end-to-end against Pi 1.10.0 (`pi -e ./looper.ts --mode json`): partial
 `tool_execution_update` events stream while a command runs, and the final result is unchanged.
 
+## Background jobs
+
+Jobs started with `&` that outlive their bash call are no longer silent. On Linux each call's process
+group is scanned when the call ends; survivors that ignore SIGINT (what bash gives async jobs) are
+registered in `LOOPER_BG_DIR/jobs.json`. They become visible three ways:
+
+- the footer shows a counter (`bg jobs: 2 — /looper-jobs`) while any are registered;
+- the tool result that left them names each pid and command;
+- `/looper-jobs` lists them (`#id`, pid, uptime, command), with argument completion.
+
+```
+/looper-jobs                 # list
+/looper-jobs kill 2          # stop job #2 (list id or raw pid both work)
+/looper-jobs kill all        # stop everything registered
+```
+
+Stopping is SIGTERM with a 2 s grace, then SIGKILL. Dead entries are pruned automatically (the
+process is gone, is a zombie, or its pid was reused — starttime is verified). The footer counter
+refreshes on bash calls and `/looper-jobs` invocations, not continuously.
+
 ## Known limitations
 
-- Background-job detection (SIGINT-ignored processes) is Linux-only (`/proc`); elsewhere the
-  fallback kills the group as Pi's built-in bash does.
+- Background-job detection and the `/looper-jobs` registry are Linux-only (`/proc`): elsewhere the
+  timeout fallback still kills the whole group like Pi's built-in bash, and no jobs are registered.
+- Jobs that leave their process group (`setsid`, double-fork daemons) are not tracked — the scan
+  only sees members of the call's own group.

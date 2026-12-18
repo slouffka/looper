@@ -7,7 +7,7 @@
  * against thin stub bases.
  */
 import { afterAll, describe, expect, test, mock } from "bun:test";
-import { mkdtempSync, readFileSync, existsSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -39,10 +39,16 @@ mock.module("@earendil-works/pi-coding-agent", () => ({
 }));
 mock.module("typebox", () => ({ Type: typeStub }));
 
-const { default: looper, collapseCarriageReturns, truncateMiddle } = await import("../looper");
+// Isolate the registry/output dirs before looper.ts reads them at import time.
+const sandbox = mkdtempSync(join(tmpdir(), "looper-test-"));
+process.env.LOOPER_BG_DIR = join(sandbox, "bg");
+process.env.LOOPER_OUTPUT_DIR = join(sandbox, "output");
+
+const { default: looper, collapseCarriageReturns, truncateMiddle, loadBgJobs } = await import("../looper");
 
 const tools: Record<string, any> = {};
 const handlers: Record<string, (event: any) => Promise<void>> = {};
+const commands: Record<string, any> = {};
 looper({
 	registerTool: (tool: any) => {
 		tools[tool.name] = tool;
@@ -50,10 +56,21 @@ looper({
 	on: (event: string, handler: any) => {
 		handlers[event] = handler;
 	},
+	registerCommand: (name: string, def: any) => {
+		commands[name] = def;
+	},
 } as any);
 
-const workdir = mkdtempSync(join(tmpdir(), "looper-test-"));
-afterAll(() => rmSync(workdir, { recursive: true, force: true }));
+const workdir = join(sandbox, "cwd");
+mkdirSync(workdir, { recursive: true });
+afterAll(() => {
+	for (const job of loadBgJobs()) {
+		try {
+			process.kill(job.pid, "SIGKILL");
+		} catch {}
+	}
+	rmSync(sandbox, { recursive: true, force: true });
+});
 
 const runBash = (command: string, opts: { timeout?: number; onUpdate?: (u: any) => void; signal?: AbortSignal } = {}) =>
 	tools.bash.execute("test-id", { command, ...(opts.timeout !== undefined ? { timeout: opts.timeout } : {}) }, opts.signal, opts.onUpdate, { cwd: workdir });
@@ -258,5 +275,70 @@ describe("prompt guidelines", () => {
 		await handlers.before_agent_start({ systemPromptOptions: { promptGuidelines: guidelines } });
 		expect(guidelines.length).toBe(4); // idempotent
 		await expect(handlers.before_agent_start({})).resolves.toBeUndefined(); // no options: no throw
+	});
+});
+
+describe.skipIf(process.platform !== "linux")("background jobs", () => {
+	const fakeUi = (sink: string[]) => ({
+		notify: (message: string) => sink.push(message),
+		setStatus: (key: string, text: string | undefined) => sink.push(`${key}=${text ?? "<cleared>"}`),
+	});
+
+	test("survivors of a call are registered and named in the result", async () => {
+		const before = new Set(loadBgJobs().map((job) => job.pid));
+		const res = await runBash("(sleep 30) & echo started");
+		expect(res.content[0].text).toContain("started");
+		expect(res.content[0].text).toContain("background job(s) running");
+		expect(res.content[0].text).toContain("/looper-jobs");
+		const fresh = loadBgJobs().filter((job) => !before.has(job.pid));
+		expect(fresh.length).toBeGreaterThanOrEqual(1);
+		for (const job of fresh) expect(existsSync(`/proc/${job.pid}`)).toBe(true);
+	}, 15_000);
+
+	test("footer status is set while jobs are registered and cleared after kill-all", async () => {
+		const seen: string[] = [];
+		const ctx = { cwd: workdir, ui: { setStatus: (key: string, text: string | undefined) => seen.push(`${key}=${text ?? "<cleared>"}`) } };
+		await tools.bash.execute("id1", { command: "(sleep 30) & true" }, undefined, undefined, ctx);
+		expect(seen.some((entry) => entry.startsWith("looper-bg=bg jobs:"))).toBe(true);
+		await commands["looper-jobs"].handler("kill all", { ui: fakeUi([]) });
+		await tools.bash.execute("id2", { command: "true" }, undefined, undefined, ctx);
+		expect(seen.some((entry) => entry === "looper-bg=<cleared>")).toBe(true);
+	}, 20_000);
+
+	test("/looper-jobs lists jobs and kills by pid", async () => {
+		const notes: string[] = [];
+		const ctx = { ui: fakeUi(notes) };
+		const before = new Set(loadBgJobs().map((job) => job.pid));
+		await runBash("(sleep 30) & true");
+		const target = loadBgJobs().find((job) => !before.has(job.pid));
+		expect(target).toBeDefined();
+		notes.length = 0;
+		await commands["looper-jobs"].handler("", ctx);
+		const listing = notes.join("\n");
+		expect(listing).toContain(`pid ${target!.pid}`);
+		expect(listing).toContain("#1");
+		notes.length = 0;
+		await commands["looper-jobs"].handler(`kill ${target!.pid}`, ctx);
+		expect(notes.join(" ")).toContain("Stopped");
+		const deadline = Date.now() + 3_000;
+		while (Date.now() < deadline && existsSync(`/proc/${target!.pid}`)) await Bun.sleep(100);
+		expect(existsSync(`/proc/${target!.pid}`)).toBe(false);
+		expect(loadBgJobs().some((job) => job.pid === target!.pid)).toBe(false);
+	}, 20_000);
+
+	test("dead entries are pruned from listings", async () => {
+		let ghost = 999_999;
+		while (existsSync(`/proc/${ghost}`)) ghost -= 1;
+		mkdirSync(join(sandbox, "bg"), { recursive: true });
+		writeFileSync(join(sandbox, "bg", "jobs.json"), JSON.stringify([{ pid: ghost, pgid: ghost, cmd: "ghost-process", startedTick: 12345, startedAtMs: Date.now() }]));
+		const notes: string[] = [];
+		await commands["looper-jobs"].handler("", { ui: fakeUi(notes) });
+		expect(notes.join("\n")).not.toContain("ghost-process");
+	});
+
+	test("unknown kill target warns and changes nothing", async () => {
+		const notes: string[] = [];
+		await commands["looper-jobs"].handler("kill 424242", { ui: fakeUi(notes) });
+		expect(notes.join(" ")).toContain("No background job matches");
 	});
 });

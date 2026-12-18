@@ -16,16 +16,20 @@
  *   write  Pi's write, but the result says what was written.
  *   all    common argument aliases (file_path, cmd, old_string, timeoutSeconds, ...) are accepted;
  *          a missing argument is reported with every parameter the tool takes.
+ *   bg     when a call ends, its process group is scanned (Linux /proc): survivors that ignore
+ *          SIGINT are background jobs — registered under LOOPER_BG_DIR, counted in the footer, and
+ *          named in the result; /looper-jobs lists and stops them.
  *   prompt Pi's system prompt is kept (cache-friendly); four rule bullets are appended via
  *          systemPromptOptions.promptGuidelines: facts-over-assumptions, background-job pattern,
  *          "low-risk reversible choice -> proceed and report" for autonomous stretches, and a
  *          guardrail: never commit known-broken code; reverting is not a substitute for fixing.
  *
  * Settings (environment): LOOPER_BASH_TIMEOUT (seconds, default 300),
- * LOOPER_MAX_OUTPUT_CHARS (default 12000), LOOPER_OUTPUT_DIR (default /tmp/looper-output).
+ * LOOPER_MAX_OUTPUT_CHARS (default 12000), LOOPER_OUTPUT_DIR (default /tmp/looper-output),
+ * LOOPER_BG_DIR (default /tmp/looper-bg).
  */
 import { spawn, spawnSync } from "node:child_process";
-import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
 	createEditToolDefinition,
@@ -47,6 +51,9 @@ const KILL_GRACE_MS = 2_000;
 const EDIT_SNIPPET_CHARS = 3_000;
 const STREAM_UPDATE_MS = 100; // live-view throttle for bash output, same as Pi's built-in bash
 const STREAM_READ_CHUNK = 1_048_576; // max bytes drained from the output file per poll
+const BG_DIR = process.env.LOOPER_BG_DIR || "/tmp/looper-bg";
+const BG_FILE = join(BG_DIR, "jobs.json");
+const LINUX_PROC = existsSync("/proc/self/stat");
 
 const BASH_GUIDELINE = `bash commands are stopped after ${DEFAULT_TIMEOUT_S}s unless a larger timeout (seconds) is passed; long servers/jobs go to the background instead: nohup CMD > /tmp/NAME.log 2>&1 &`;
 
@@ -202,6 +209,92 @@ async function stopForeground(pgid: number, exited: () => boolean): Promise<void
 	signal(pgid, "SIGKILL"); // the shell itself
 }
 
+// ---------------------------------------------------------------------------------------------
+// Background job registry: survivors of a call's process group that ignore SIGINT are jobs the
+// user meant to keep running. They stay visible instead: footer counter, result note, /looper-jobs.
+// ---------------------------------------------------------------------------------------------
+
+interface BgJob {
+	pid: number;
+	pgid: number;
+	cmd: string;
+	startedTick: number; // /proc starttime — guards against pid reuse
+	startedAtMs: number; // approx wall-clock start, for "up ~Xs" display
+}
+
+/** /proc/<pid>/stat fields after ") ": state ppid pgrp ... starttime is field 22 (index 19). */
+function procStatFields(pid: number): string[] | undefined {
+	try {
+		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		return stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+	} catch {
+		return undefined;
+	}
+}
+
+const procState = (pid: number) => procStatFields(pid)?.[0];
+
+function procStartTick(pid: number): number | undefined {
+	const fields = procStatFields(pid);
+	return fields ? Number(fields[19]) : undefined;
+}
+
+function procCmdline(pid: number): string {
+	try {
+		return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean).join(" ");
+	} catch {
+		return "";
+	}
+}
+
+export function loadBgJobs(): BgJob[] {
+	try {
+		const jobs = JSON.parse(readFileSync(BG_FILE, "utf8"));
+		return Array.isArray(jobs) ? jobs : [];
+	} catch {
+		return [];
+	}
+}
+
+function saveBgJobs(jobs: BgJob[]): void {
+	try {
+		mkdirSync(BG_DIR, { recursive: true });
+		writeFileSync(BG_FILE, JSON.stringify(jobs, null, 2));
+	} catch {}
+}
+
+/** Drop entries whose process is gone or a zombie, or whose pid was reused (starttime must match). */
+function pruneBgJobs(): BgJob[] {
+	const jobs = loadBgJobs();
+	const alive = jobs.filter((job) => {
+		const state = procState(job.pid);
+		return state !== undefined && state !== "Z" && procStartTick(job.pid) === job.startedTick;
+	});
+	if (alive.length !== jobs.length) saveBgJobs(alive);
+	return alive;
+}
+
+/** Register the call's surviving SIGINT-ignoring group members as background jobs. Linux only. */
+function registerBgSurvivors(pgid: number): BgJob[] {
+	if (!LINUX_PROC) return [];
+	const fresh: BgJob[] = [];
+	try {
+		const existing = loadBgJobs();
+		const known = new Set(existing.map((job) => job.pid));
+		const bootMs = Date.now() - parseFloat(readFileSync("/proc/uptime", "utf8")) * 1000;
+		for (const pid of groupMembers(pgid)) {
+			if (known.has(pid)) continue;
+			const state = procState(pid);
+			if (state === undefined || state === "Z" || !isBackgroundJob(pid)) continue;
+			const tick = procStartTick(pid);
+			if (tick === undefined) continue;
+			fresh.push({ pid, pgid, cmd: procCmdline(pid), startedTick: tick, startedAtMs: bootMs + tick * 10 });
+		}
+		if (fresh.length) saveBgJobs([...existing, ...fresh]);
+	} catch {}
+	return fresh;
+}
+
 let runCounter = 0;
 
 interface ShellRun {
@@ -212,6 +305,7 @@ interface ShellRun {
 	seconds: number;
 	output: string;
 	outputFile: string;
+	bgJobs: BgJob[];
 }
 
 /** Live-view callback: receives the CR-collapsed rolling tail of everything written so far. */
@@ -296,6 +390,8 @@ async function runShell(command: string, cwd: string, timeoutS: number, abort?: 
 	}
 	try {
 		const { code, sig } = await done;
+		// Linux: anything in the group still alive and ignoring SIGINT is a background job we left behind.
+		const bgJobs = registerBgSurvivors(pgid);
 		const size = statSync(outputFile).size;
 		const buffer = Buffer.alloc(size);
 		const readFd = openSync(outputFile, "r");
@@ -318,6 +414,7 @@ async function runShell(command: string, cwd: string, timeoutS: number, abort?: 
 			seconds: (Date.now() - started) / 1000,
 			output: buffer.toString("utf8"),
 			outputFile,
+			bgJobs,
 		};
 	} finally {
 		clearTimeout(timer);
@@ -355,7 +452,7 @@ function bashTool() {
 			if (out && typeof out.timeout === "string" && /^\d+(\.\d+)?$/.test(out.timeout)) out.timeout = Number(out.timeout);
 			return requireArgs("bash", out, { command: "string", timeout: "seconds" }, ["command"]);
 		},
-		async execute(_id: string, params: { command: string; timeout?: number }, abort: AbortSignal | undefined, onUpdate: ((update: { content: Array<{ type: "text"; text: string }>; details?: Record<string, unknown> }) => void) | undefined, ctx: { cwd?: string } | undefined) {
+		async execute(_id: string, params: { command: string; timeout?: number }, abort: AbortSignal | undefined, onUpdate: ((update: { content: Array<{ type: "text"; text: string }>; details?: Record<string, unknown> }) => void) | undefined, ctx: { cwd?: string; ui?: { setStatus?: (key: string, text: string | undefined) => void } } | undefined) {
 			const requested = params.timeout;
 			if (requested !== undefined && (!Number.isFinite(requested) || requested <= 0)) {
 				throw new Error(`Invalid timeout ${requested}: give a positive number of seconds (default ${DEFAULT_TIMEOUT_S}, max ${MAX_TIMEOUT_S}).`);
@@ -389,6 +486,13 @@ function bashTool() {
 				);
 			else if (run.exitCode !== 0) notes.push(run.exitCode === null ? `[killed by ${run.signal}]` : `[exit code ${run.exitCode}]`);
 			if (!run.timedOut && run.seconds >= 30) notes.push(`[took ${formatSeconds(run.seconds)}]`);
+			if (run.bgJobs.length) {
+				notes.push(
+					`[left ${run.bgJobs.length} background job(s) running: ${run.bgJobs.map((job) => `pid ${job.pid} (${job.cmd.slice(0, 60) || "unknown"})`).join("; ")}. The user can list and stop them with /looper-jobs.]`,
+				);
+			}
+			const bgTotal = pruneBgJobs().length;
+			ctx?.ui?.setStatus?.("looper-bg", bgTotal > 0 ? `bg jobs: ${bgTotal} — /looper-jobs` : undefined);
 			const body = output.trim() === "" ? "(no output)" : output.replace(/\n+$/, "");
 			const text = notes.length ? `${body}\n${notes.join(" ")}` : body;
 			return {
@@ -478,5 +582,73 @@ export default function looper(pi: ExtensionAPI) {
 		const guidelines = event.systemPromptOptions?.promptGuidelines;
 		if (!Array.isArray(guidelines)) return;
 		for (const g of LOOPER_GUIDELINES) if (!guidelines.includes(g)) guidelines.push(g);
+	});
+	pi.registerCommand("looper-jobs", {
+		description: "List background jobs left by bash calls and stop them: /looper-jobs kill <id|pid> | all",
+		getArgumentCompletions: (prefix: string) => {
+			const jobs = pruneBgJobs();
+			const items = [
+				{ value: "kill", label: "kill — stop selected jobs" },
+				...jobs.flatMap((job, i) => [
+					{ value: String(i + 1), label: `#${i + 1} pid ${job.pid} ${job.cmd.slice(0, 40)}` },
+					{ value: String(job.pid), label: `kill pid ${job.pid}` },
+				]),
+				{ value: "kill all", label: "kill all background jobs" },
+			];
+			return items.filter((item) => item.value.startsWith(prefix));
+		},
+		handler: async (args: string, ctx: any) => {
+			const ui = ctx?.ui;
+			const notify = (message: string, type: "info" | "warning" | "error" = "info") => {
+				if (typeof ui?.notify === "function") ui.notify(message, type);
+			};
+			const refreshStatus = () => {
+				const total = pruneBgJobs().length;
+				if (typeof ui?.setStatus === "function") ui.setStatus("looper-bg", total > 0 ? `bg jobs: ${total} — /looper-jobs` : undefined);
+			};
+			const parts = args.trim().split(/\s+/).filter(Boolean);
+			if (parts[0] !== "kill") {
+				const jobs = pruneBgJobs();
+				if (!jobs.length) notify("No background jobs running.", "info");
+				else
+					notify(
+						jobs.map((job, i) => `#${i + 1}  pid ${job.pid}  up ~${formatSeconds((Date.now() - job.startedAtMs) / 1000)}  ${job.cmd || "(unknown command)"}`).join("\n") +
+							`\nStop with: /looper-jobs kill <id|pid>   (or: /looper-jobs kill all)`,
+					"info",
+				);
+				refreshStatus();
+				return;
+			}
+			const targets = parts.slice(1);
+			if (!targets.length) {
+				notify("Usage: /looper-jobs kill <id|pid> [more...]  or  /looper-jobs kill all", "warning");
+				return;
+			}
+			const jobs = pruneBgJobs();
+			const selected: BgJob[] = [];
+			if (targets[0] === "all") selected.push(...jobs);
+			else
+				for (const target of targets) {
+					const n = Number(target);
+					const job = Number.isFinite(n) ? jobs.find((j, i) => j.pid === n || i + 1 === n) : undefined;
+					if (!job) notify(`No background job matches "${target}".`, "warning");
+					else if (!selected.includes(job)) selected.push(job);
+				}
+			if (!selected.length) {
+				refreshStatus();
+				return;
+			}
+			const describe = (job: BgJob) => `pid ${job.pid}${job.cmd ? ` (${job.cmd.slice(0, 40)})` : ""}`;
+			for (const job of selected) signal(job.pid, "SIGTERM");
+			const deadline = Date.now() + KILL_GRACE_MS;
+			while (Date.now() < deadline && selected.some((job) => LINUX_PROC && existsSync(`/proc/${job.pid}`))) {
+				await new Promise((r) => setTimeout(r, 50));
+			}
+			for (const job of selected) if (LINUX_PROC && existsSync(`/proc/${job.pid}`)) signal(job.pid, "SIGKILL");
+			await new Promise((r) => setTimeout(r, 300)); // let the kernel reap before pruning
+			saveBgJobs(loadBgJobs().filter((job) => !selected.includes(job)));
+			notify(`Stopped ${selected.length} background job(s): ${selected.map(describe).join(", ")}.`, "info");
+			refreshStatus();
+		},
 	});
 }
