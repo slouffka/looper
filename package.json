@@ -1,0 +1,11 @@
+{
+  "name": "@slouffka/pi-looper",
+  "version": "0.1.0",
+  "description": "Pi extension hardening bash/read/edit/write from Harness Leaderboard findings (oppi-style), tuned for interactive + autonomous work",
+  "license": "MIT",
+  "pi": {
+    "extensions": [
+      "./looper.ts"
+    ]
+  }
+}

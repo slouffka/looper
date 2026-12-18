@@ -1,0 +1,61 @@
+# looper
+
+A hardening layer for Pi's four core tools (`bash`, `read`, `edit`, `write`), built from the
+findings in the [Harness Leaderboard](https://huggingface.co/spaces/harness-hub/harness-leaderboard)
+trajectories, as published by Hugging Face in [oppi](https://github.com/huggingface/oppi) — but
+tuned for an **interactive + autonomous** workflow instead of leaderboard runs.
+
+Oppi replaces Pi's whole system prompt and ships for Pi 1.2.0. Looper keeps Pi 1.10's prompt
+(cache-friendly, works interactively) and only replaces the tools, adding three prompt guidelines.
+
+## What looper changes
+
+| Area | Behavior |
+| --- | --- |
+| `bash` timeout | Default 300 s (`LOOPER_BASH_TIMEOUT`), stated in the tool description and the prompt. A hung call can no longer eat the whole budget. |
+| `bash` timeout kill | Only the foreground is stopped: SIGINT to the process group (background jobs ignore it), then SIGKILL for what is left. Background jobs keep running — verified: a background job appended 5/5 ticks after a timed-out call. |
+| `bash` output plumbing | stdout/stderr go to a file, not a pipe: a chatty background job can neither block the call nor die of SIGPIPE. |
+| `bash` output shaping | Output over 12 000 chars (`LOOPER_MAX_OUTPUT_CHARS`) keeps 1/3 head + 2/3 tail, cut on line boundaries, with counts, the saved full-output path, and `grep -n` / `sed -n` hints. Carriage-return progress bars collapse to their last frame. |
+| `bash` results | Timeout/exit notes tell the model what happened and how to recover (larger `timeout`, or `nohup CMD > /tmp/NAME.log 2>&1 &`). Runs ≥ 30 s report their duration. |
+| `read` | Pi's read, but an image result names its file (`Image /app/chart.png [image/png]` instead of `Read image file [image/png]`). |
+| `edit` | Pi's multi-edit, but the result shows the changed lines (diff capped at 3 000 chars) instead of a bare "Successfully replaced" — fewer re-reads. |
+| `write` | The result reports lines and bytes written. |
+| arguments | Common aliases are accepted (`cmd`, `script`, `file_path`, `filename`, `old_string`, `new_string`, `timeoutSeconds`, `contents`, ...). A missing required argument fails with a message listing **every** parameter the tool takes. |
+| system prompt | Kept as Pi's. Three guidelines are appended: prefer task/file facts over assumptions; start long jobs with `nohup ... &`; for low-risk reversible choices, proceed and report instead of stopping to ask. |
+
+Kept from Pi: reasoning replay, sessions, compaction, the read tool's limits and its text-only
+notice, edit matching and errors, structured bash results for codemode (`output`, `exit_code`,
+`wall_time_seconds`, `full_output_path`).
+
+## Settings (environment)
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `LOOPER_BASH_TIMEOUT` | `300` | Default bash timeout in seconds (max 24 h per call). |
+| `LOOPER_MAX_OUTPUT_CHARS` | `12000` | Output length before head+tail truncation kicks in. |
+| `LOOPER_OUTPUT_DIR` | `/tmp/looper-output` | Where full command output is saved. |
+
+## Install
+
+```sh
+# single file, global
+cp looper.ts ~/.pi/agent/extensions/looper.ts
+
+# or per project
+cp looper.ts .pi/extensions/looper.ts
+
+# or one-off
+pi -e /path/to/looper.ts
+```
+
+Tested against Pi 1.10.0 with a smoke suite covering: simple execution, argument aliases,
+missing-argument errors, timeout behavior, background-job survival across a timed-out call,
+progress-bar collapsing, head+tail truncation, edit diff output, write reporting.
+
+## Known limitations
+
+- The custom `bash` tool does not stream output live into the TUI (same tradeoff oppi made):
+  the result arrives in full when the command finishes. A live log tail could be added via
+  `onUpdate` polling the output file.
+- Background-job detection (SIGINT-ignored processes) is Linux-only (`/proc`); elsewhere the
+  fallback kills the group as Pi's built-in bash does.
