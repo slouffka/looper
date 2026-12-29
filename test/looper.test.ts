@@ -50,6 +50,13 @@ function fakeBase(name: string, cwd?: string) {
 }
 
 mock.module("@earendil-works/pi-coding-agent", () => ({
+	// Match Pi's Windows env transport. Exercise the real Git Bash and taskkill executables.
+	SHELL_COMMAND_ENV_VAR: "PI_BASH_COMMAND",
+	getShellConfig: (path?: string) => ({
+		shell: path || join(process.env.ProgramFiles!, "Git", "bin", "bash.exe"),
+		args: ["-c", 'eval -- "$PI_BASH_COMMAND"'],
+		commandTransport: "env",
+	}),
 	createReadToolDefinition: (cwd: string) => fakeBase("read", cwd),
 	createEditToolDefinition: (cwd: string) => ({
 		...fakeBase("edit", cwd),
@@ -67,7 +74,7 @@ mock.module("typebox", () => ({ Type: typeStub }));
 // Isolate the registry/output dirs before looper.ts reads them at import time.
 const sandbox = mkdtempSync(join(tmpdir(), "looper-test-"));
 process.env.LOOPER_JOBS_DIR = join(sandbox, "jobs");
-process.env.LOOPER_OUTPUT_DIR = join(sandbox, "output");
+process.env.LOOPER_OUTPUT_DIR = join(sandbox, "user's output");
 
 const { default: looper, collapseCarriageReturns, truncateMiddle, loadBgJobs, gcStaleSnapshots, isSameAliveJob } = await import("../looper");
 
@@ -145,7 +152,7 @@ describe("pure functions", () => {
 		expect(collapseCarriageReturns("\r\r\r")).toBe("");
 	});
 
-	test("isSameAliveJob: alive self, reused tick, missing pid", () => {
+	test.skipIf(process.platform !== "linux")("isSameAliveJob: alive self, reused tick, missing pid", () => {
 		const self = { pid: process.pid, pgid: process.pid, cmd: "self", startedTick: 0, startedAtMs: Date.now() };
 		// real startedTick of this process from /proc, then a wrong one on purpose
 		const stat = readFileSync(`/proc/${process.pid}/stat`, "utf8");
@@ -262,6 +269,10 @@ describe("bash execution", () => {
 		expect(existsSync(full)).toBe(true);
 		expect(readFileSync(full, "utf8")).toContain("1000 padding"); // snapshot keeps everything
 		expect(res.structuredContent.full_output_path).toBe(full);
+		// The displayed commands must work even for a temp directory with spaces and quotes.
+		const arg = text.match(/grep -n PATTERN (.*?), or print/)![1];
+		const lookup = await runBash(`grep -n '^1000 padding$' ${arg}`);
+		expect(lookup.content[0].text).toBe("1000:1000 padding");
 	});
 
 	test("huge output is bounded in memory, head+tail kept", async () => {
@@ -338,6 +349,11 @@ describe("bash execution", () => {
 		expect(res.details.timedOut).toBe(true);
 		const text: string = res.content[0].text;
 		expect(text).toContain("[timed out after 1.0s");
+		if (process.platform === "win32") {
+			expect(text).toContain("entire command tree");
+			expect(text).not.toContain("still running");
+			return;
+		}
 		expect(text).toContain("background jobs it started are still running");
 		expect(text).toContain("nohup");
 	});
@@ -422,6 +438,34 @@ describe("bash execution", () => {
 	}, 20_000);
 });
 
+describe.skipIf(process.platform !== "win32")("Windows Git Bash", () => {
+	test("keeps long multiline commands intact and runs them in the requested cwd", async () => {
+		const res = await runBash(`# ${"x".repeat(10_000)}\nprintf '%s' 'Привет 🚀' > "hello world.txt"\ncat "hello world.txt"`);
+		expect(res.structuredContent.output).toBe("Привет 🚀");
+		expect(readFileSync(join(workdir, "hello world.txt"), "utf8")).toBe("Привет 🚀");
+		expect(commands["looper-jobs"]).toBeUndefined();
+	});
+
+	for (const reason of ["abort", "timeout"]) {
+		test(`${reason} stops descendants as well as the shell`, async () => {
+			const ac = new AbortController();
+			const marker = `leaked-${reason}`;
+			const res = await runBash(`(echo ready; sleep 2; echo leaked > ${marker}) & wait`, {
+				signal: ac.signal,
+				timeout: reason === "timeout" ? 1 : 5,
+				onUpdate: (u) => {
+					if (reason === "abort" && u.content[0]?.text.includes("ready")) ac.abort();
+				},
+			});
+			expect(res.structuredContent.output).toContain("ready");
+			expect(res.content[0].text).toContain(reason === "abort" ? "[command aborted]" : "[timed out");
+			expect(res.content[0].text).not.toContain("taskkill failed");
+			await Bun.sleep(2200);
+			expect(existsSync(join(workdir, marker))).toBe(false);
+		}, 10_000);
+	}
+});
+
 describe("read/edit/write wrapping", () => {
 	test("read names the image literally in both notes and keeps hints and image data", async () => {
 		const res = await tools.read.execute("id", { path: "/app/$&.png" }, undefined, undefined, { cwd: workdir });
@@ -493,9 +537,11 @@ describe.skipIf(process.platform !== "linux")("background jobs", () => {
 		setStatus: (key: string, text: string | undefined) => sink.push(`${key}=${text ?? "<cleared>"}`),
 	});
 
+	// Use plain async commands for the registry tests. Bash 5.2 can reset SIGINT when it
+	// optimizes a single-command subshell like (sleep 30) &, unlike Bash 5.3.
 	test("survivors of a call are registered and named in the result", async () => {
 		const before = new Set(loadBgJobs().map((job) => job.pid));
-		const res = await runBash("(sleep 30) & echo started");
+		const res = await runBash("sleep 30 & echo started");
 		expect(res.content[0].text).toContain("started");
 		expect(res.content[0].text).toContain("background job(s) running");
 		expect(res.content[0].text).toContain("/looper-jobs");
@@ -507,7 +553,7 @@ describe.skipIf(process.platform !== "linux")("background jobs", () => {
 	test("footer status is set while jobs are registered and cleared after kill-all", async () => {
 		const seen: string[] = [];
 		const ctx = { cwd: workdir, ui: { setStatus: (key: string, text: string | undefined) => seen.push(`${key}=${text ?? "<cleared>"}`) } };
-		await tools.bash.execute("id1", { command: "(sleep 30) & true" }, undefined, undefined, ctx);
+		await tools.bash.execute("id1", { command: "sleep 30 & true" }, undefined, undefined, ctx);
 		expect(seen.some((entry) => entry.startsWith("looper-jobs=bg jobs:"))).toBe(true);
 		await commands["looper-jobs"].handler("kill all", { ui: fakeUi([]) });
 		await tools.bash.execute("id2", { command: "true" }, undefined, undefined, ctx);
@@ -518,7 +564,7 @@ describe.skipIf(process.platform !== "linux")("background jobs", () => {
 		const notes: string[] = [];
 		const ctx = { ui: fakeUi(notes) };
 		const before = new Set(loadBgJobs().map((job) => job.pid));
-		await runBash("(sleep 30) & true");
+		await runBash("sleep 30 & true");
 		const target = loadBgJobs().find((job) => !before.has(job.pid));
 		expect(target).toBeDefined();
 		expect(target!.ownerPid).toBe(process.pid); // registered by this very pi instance
@@ -555,7 +601,7 @@ describe.skipIf(process.platform !== "linux")("background jobs", () => {
 
 	test("timed-out call still registers and reports its background jobs", async () => {
 		const before = new Set(loadBgJobs().map((job) => job.pid));
-		const res = await runBash("(sleep 30) & sleep 10", { timeout: 1 });
+		const res = await runBash("sleep 30 & sleep 10", { timeout: 1 });
 		expect(res.details.timedOut).toBe(true);
 		const text: string = res.content[0].text;
 		expect(text).toContain("[timed out after 1.0s");
@@ -567,7 +613,7 @@ describe.skipIf(process.platform !== "linux")("background jobs", () => {
 
 	test("argument completion offers runnable kill commands", async () => {
 		const before = new Set(loadBgJobs().map((job) => job.pid));
-		await runBash("(sleep 30) & true");
+		await runBash("sleep 30 & true");
 		const job = loadBgJobs().find((entry) => !before.has(entry.pid));
 		expect(job).toBeDefined();
 		const id = loadBgJobs().findIndex((entry) => entry.pid === job!.pid) + 1;
@@ -581,7 +627,7 @@ describe.skipIf(process.platform !== "linux")("background jobs", () => {
 
 	test("registered command lines stay single-line", async () => {
 		const before = new Set(loadBgJobs().map((job) => job.pid));
-		await runBash("(sleep 30) &\necho done"); // multi-line script: the subshell inherits it in its cmdline
+		await runBash("(sleep 30 & wait) &\necho done"); // keep the subshell and its multi-line cmdline alive
 		const fresh = loadBgJobs().filter((job) => !before.has(job.pid));
 		expect(fresh.length).toBeGreaterThanOrEqual(1);
 		for (const job of fresh) expect(job.cmd).not.toMatch(/[\r\n]/);
@@ -666,7 +712,9 @@ describe.skipIf(process.platform !== "linux")("background jobs", () => {
 		while (Date.now() < deadline && findByCmd("sleep 46") !== undefined) await Bun.sleep(100);
 		expect(findByCmd("sleep 46")).toBeUndefined(); // abort kills the group, unlike a timeout
 	}, 15_000);
+});
 
+describe("snapshot cleanup", () => {
 	test("gcStaleSnapshots removes only old .full.log files", () => {
 		const dir = process.env.LOOPER_OUTPUT_DIR as string;
 		mkdirSync(dir, { recursive: true });

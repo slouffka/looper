@@ -4,8 +4,8 @@
  *
  * What it changes (everything else stays Pi's):
  *   bash   default timeout (LOOPER_BASH_TIMEOUT, 300 s), stated in description + prompt. On timeout
- *          only the foreground is stopped (SIGINT to the group, which background jobs ignore, then
- *          SIGKILL for what is left); background jobs keep running. Output goes to a file, not a
+ *          Linux keeps background jobs running. Windows uses Git Bash and stops the process tree
+ *          on both timeout and abort. Output goes to a file, not a
  *          pipe, so a chatty background job can neither block the call nor die of SIGPIPE. Output
  *          over LOOPER_MAX_OUTPUT_CHARS (12000) keeps 1/3 head + 2/3 tail on line boundaries, with
  *          the full output saved and a grep/sed hint. Carriage-return progress bars collapse. While
@@ -29,15 +29,19 @@
  *
  * Settings (environment): LOOPER_BASH_TIMEOUT (seconds, default 300),
  * LOOPER_MAX_OUTPUT_CHARS (default 12000), LOOPER_OUTPUT_DIR (default /tmp/looper-output),
- * LOOPER_JOBS_DIR (default /tmp/looper-jobs).
+ * LOOPER_JOBS_DIR (default /tmp/looper-jobs). On Windows use the system temp directory instead
+ * of /tmp and optionally set LOOPER_BASH_PATH to the Git Bash executable.
  */
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	createEditToolDefinition,
 	createReadToolDefinition,
 	createWriteToolDefinition,
+	getShellConfig,
+	SHELL_COMMAND_ENV_VAR,
 	type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -49,7 +53,9 @@ const num = (name: string, fallback: number) => {
 const DEFAULT_TIMEOUT_S = num("LOOPER_BASH_TIMEOUT", 300);
 const MAX_TIMEOUT_S = 24 * 3600;
 const MAX_OUTPUT_CHARS = num("LOOPER_MAX_OUTPUT_CHARS", 12_000);
-const OUTPUT_DIR = process.env.LOOPER_OUTPUT_DIR || "/tmp/looper-output";
+const WINDOWS = process.platform === "win32";
+const TEMP_ROOT = WINDOWS ? tmpdir() : "/tmp";
+const OUTPUT_DIR = process.env.LOOPER_OUTPUT_DIR || join(TEMP_ROOT, "looper-output");
 const KILL_GRACE_MS = 2_000;
 const EDIT_SNIPPET_CHARS = 3_000;
 const STREAM_UPDATE_MS = 100; // live-view throttle for bash output, same as Pi's built-in bash
@@ -62,11 +68,13 @@ const TAIL_KEEP = MAX_OUTPUT_CHARS - Math.floor(MAX_OUTPUT_CHARS / 3) + 2;
 // Beyond this size the exact-count pass (one full stream, needed for "lines X-Y of Z") is not
 // worth its time: byte-level head/tail slices and an approximate size marker instead.
 const FAST_PATH_BYTES = 64 * 1024 * 1024;
-const JOBS_DIR = process.env.LOOPER_JOBS_DIR || "/tmp/looper-jobs";
+const JOBS_DIR = process.env.LOOPER_JOBS_DIR || join(TEMP_ROOT, "looper-jobs");
 const bgJobFile = (pid: number) => join(JOBS_DIR, `job-${pid}.json`);
-const LINUX_PROC = existsSync("/proc/self/stat");
+const LINUX_PROC = process.platform === "linux" && existsSync("/proc/self/stat");
 
-const BASH_GUIDELINE = `bash commands are stopped after ${DEFAULT_TIMEOUT_S}s unless a larger timeout (seconds) is passed; long servers/jobs go to the background instead: nohup CMD > /tmp/NAME.log 2>&1 &`;
+const BASH_GUIDELINE = WINDOWS
+	? `Use Git Bash syntax on Windows. Commands time out after ${DEFAULT_TIMEOUT_S}s unless a larger timeout (seconds) is passed. Timeout and abort stop the entire process tree, including background jobs`
+	: `bash commands are stopped after ${DEFAULT_TIMEOUT_S}s unless a larger timeout (seconds) is passed; long servers/jobs go to the background instead: nohup CMD > /tmp/NAME.log 2>&1 &`;
 
 // ---------------------------------------------------------------------------------------------
 // System prompt guidelines (appended to Pi's own prompt; the prompt itself is never replaced)
@@ -74,7 +82,9 @@ const BASH_GUIDELINE = `bash commands are stopped after ${DEFAULT_TIMEOUT_S}s un
 
 const LOOPER_GUIDELINES = [
 	"Prefer the facts the task and its files give you (dates, versions, paths, data) over your own assumptions.",
-	"Start servers and long jobs in the background: nohup CMD > /tmp/NAME.log 2>&1 & . They keep running after the call returns.",
+	WINDOWS
+		? "For long Git Bash commands, set an appropriate timeout in seconds. Background jobs are not tracked on Windows."
+		: "Start servers and long jobs in the background: nohup CMD > /tmp/NAME.log 2>&1 & . They keep running after the call returns.",
 	"When a choice is low-risk and reversible, pick the sound option, proceed, and report it in the summary instead of stopping to ask.",
 	"Never commit code you know to be broken: fix it or roll it back first; a commit is not a checkpoint for broken work, and reverting is not a substitute for fixing a failure you introduced.",
 ];
@@ -151,6 +161,15 @@ export function collapseCarriageReturns(text: string): string {
 
 const countLines = (text: string) => (text === "" ? 0 : text.split("\n").length - (text.endsWith("\n") ? 1 : 0));
 
+function snapshotHint(fullPath?: string, lines?: number): string {
+	if (!fullPath) return "";
+	// Keep the native path for Pi, but give Bash a quoted argument it can use verbatim.
+	const path = WINDOWS ? fullPath.replaceAll("\\", "/") : fullPath;
+	const arg = `'${path.replaceAll("'", "'\\''")}'`;
+	const count = lines === undefined ? "" : ` (${lines} lines)`;
+	return ` Full output${count}: ${fullPath}. Search it with grep -n PATTERN ${arg}, or print a range with sed -n 'START,ENDp' ${arg}.`;
+}
+
 /**
  * Cut `text` to about `limit` chars, keeping 1/3 head and 2/3 tail on line boundaries, with a marker
  * in the middle. `fullPath` is where the complete output is saved.
@@ -172,9 +191,7 @@ export function truncateMiddle(text: string, limit: number, fullPath?: string): 
 	const lastOmitted = totalLines - countLines(tail) + (tail.startsWith("\n") ? 0 : text[tailStart - 1] === "\n" ? 0 : 1);
 	const omittedChars = tailStart - headEnd;
 	if (omittedChars <= 0) return { text: text.slice(0, limit), truncated: true }; // line boundaries left nothing to omit
-	const where = fullPath
-		? ` Full output (${totalLines} lines): ${fullPath}. Search it with grep -n PATTERN ${fullPath}, or print a range with sed -n 'START,ENDp' ${fullPath}.`
-		: "";
+	const where = snapshotHint(fullPath, totalLines);
 	const marker = `${head.endsWith("\n") ? "" : "\n"}[... ${omittedChars} chars omitted (lines ${firstOmitted}-${Math.max(firstOmitted, lastOmitted)} of ${totalLines}).${where} ...]\n`;
 	return { text: head + marker + tail, truncated: true };
 }
@@ -379,6 +396,7 @@ export function isSameAliveJob(job: ProcessIdentity): boolean {
 
 /** Drop entries whose process is gone or a zombie, or whose pid was reused (starttime must match). */
 function pruneBgJobs(): BgJob[] {
+	if (!LINUX_PROC) return [];
 	return loadBgJobs().filter((job) => {
 		const alive = isSameAliveJob(job);
 		if (!alive) removeBgJob(job.pid);
@@ -414,6 +432,7 @@ interface ShellRun {
 	signal: NodeJS.Signals | null;
 	timedOut: boolean;
 	aborted: boolean;
+	treeKillFailed: boolean;
 	seconds: number;
 	bounded: BoundedOutput;
 	outputFile: string;
@@ -572,9 +591,7 @@ export function assembleBoundedOutput(b: BoundedOutput, fullPath?: string): { te
 		} else if (/^[\uDC00-\uDFFF]/.test(tailPortion)) {
 			tailPortion = tailPortion.slice(1);
 		}
-		const where = fullPath
-			? ` Full output: ${fullPath}. Search it with grep -n PATTERN ${fullPath}, or print a range with sed -n 'START,ENDp' ${fullPath}.`
-			: "";
+		const where = snapshotHint(fullPath);
 		const marker = `${headPortion.endsWith("\n") ? "" : "\n"}[... ~${humanBytes(b.totalChars)} omitted.${where} ...]\n`;
 		return { text: headPortion + marker + tailPortion, truncated: true };
 	}
@@ -598,9 +615,7 @@ export function assembleBoundedOutput(b: BoundedOutput, fullPath?: string): { te
 	const omittedChars = b.totalChars - TAIL_KEEP + tailStart - headEnd;
 	const firstOmitted = countLines(headPortion) + (headPortion.endsWith("\n") || headPortion === "" ? 1 : 0);
 	const lastOmitted = b.totalLines - countLines(tailPortion) + (tailPortion.startsWith("\n") ? 0 : b.tail[tailStart - 1] === "\n" ? 0 : 1);
-	const where = fullPath
-		? ` Full output (${b.totalLines} lines): ${fullPath}. Search it with grep -n PATTERN ${fullPath}, or print a range with sed -n 'START,ENDp' ${fullPath}.`
-		: "";
+	const where = snapshotHint(fullPath, b.totalLines);
 	const marker = `${headPortion.endsWith("\n") ? "" : "\n"}[... ${omittedChars} chars omitted (lines ${firstOmitted}-${Math.max(firstOmitted, lastOmitted)} of ${b.totalLines}).${where} ...]\n`;
 	return { text: headPortion + marker + tailPortion, truncated: true };
 }
@@ -608,19 +623,48 @@ export function assembleBoundedOutput(b: BoundedOutput, fullPath?: string): { te
 /** Live-view callback: receives the CR-collapsed rolling tail of everything written so far. */
 type StreamTail = (tailText: string) => void;
 
+function shellLaunch(command: string) {
+	if (!WINDOWS) return { shell: "bash", args: ["-c", command], env: process.env };
+	// Pi finds Git Bash even when System32's WSL launcher is first on PATH. Its env transport
+	// preserves long and multiline commands that the Windows Bash argv parser can truncate.
+	const config = getShellConfig(process.env.LOOPER_BASH_PATH);
+	if (config.commandTransport !== "env") {
+		throw new Error("Looper needs native Git Bash on Windows. Install Git for Windows or set LOOPER_BASH_PATH to Git\\bin\\bash.exe.");
+	}
+	return { shell: config.shell, args: config.args, env: { ...process.env, [SHELL_COMMAND_ENV_VAR]: command } };
+}
+
+/** Windows has no negative-pid group signals. Wait for taskkill before collecting the output. */
+function stopWindowsTree(child: ChildProcess): Promise<boolean> {
+	const taskkill = join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe");
+	return new Promise((resolve) => {
+		execFile(taskkill, ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, timeout: KILL_GRACE_MS }, (error) => {
+			// A missing or blocked taskkill must not turn a timeout into an indefinite wait.
+			if (error && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+			resolve(!error);
+		});
+	});
+}
+
 async function runShell(command: string, cwd: string, timeoutS: number, abort?: AbortSignal, onStream?: StreamTail): Promise<ShellRun> {
+	const launch = shellLaunch(command);
 	mkdirSync(OUTPUT_DIR, { recursive: true });
 	const outputFile = join(OUTPUT_DIR, `run-${process.pid}-${++runCounter}.log`);
 	const fd = openSync(outputFile, "w");
 	const started = Date.now();
 	// stdout and stderr go to a file, not a pipe: a background job that keeps the descriptor can
 	// write to it forever without blocking this call or getting SIGPIPE when the call returns.
-	const child = spawn("bash", ["-c", command], { cwd, detached: true, stdio: ["ignore", fd, fd], env: process.env });
-	closeSync(fd);
+	let child: ChildProcess;
+	try {
+		child = spawn(launch.shell, launch.args, { cwd, detached: !WINDOWS, windowsHide: true, stdio: ["ignore", fd, fd], env: launch.env });
+	} finally {
+		closeSync(fd);
+	}
 	let exited = false;
 	let timedOut = false;
 	let aborted = false;
-	const done = new Promise<{ code: number | null; sig: NodeJS.Signals }>((resolve, reject) => {
+	let windowsStop: Promise<boolean> | undefined;
+	const done = new Promise<{ code: number | null; sig: NodeJS.Signals | null }>((resolve, reject) => {
 		child.once("error", reject);
 		child.once("exit", (code, sig) => {
 			exited = true;
@@ -628,13 +672,19 @@ async function runShell(command: string, cwd: string, timeoutS: number, abort?: 
 		});
 	});
 	const pgid = child.pid as number;
+	const stop = () => {
+		if (exited || !pgid) return;
+		if (WINDOWS) windowsStop ??= stopWindowsTree(child);
+		else if (aborted) signal(-pgid, "SIGKILL");
+		else void stopForeground(pgid, () => exited);
+	};
 	const timer = setTimeout(() => {
 		timedOut = true;
-		void stopForeground(pgid, () => exited);
+		stop();
 	}, timeoutS * 1000);
 	const onAbort = () => {
 		aborted = true;
-		signal(-pgid, "SIGKILL");
+		stop();
 	};
 	abort?.addEventListener("abort", onAbort, { once: true });
 	// Live view: poll the output file and hand the caller a throttled rolling tail. The reads never
@@ -688,6 +738,7 @@ async function runShell(command: string, cwd: string, timeoutS: number, abort?: 
 	}
 	try {
 		const { code, sig } = await done;
+		const treeKillFailed = windowsStop !== undefined && !(await windowsStop);
 		// Linux: anything in the group still alive and ignoring SIGINT is a background job we left behind.
 		const bgJobs = registerBgSurvivors(pgid);
 		// only what was written up to now: background jobs may keep appending
@@ -697,6 +748,7 @@ async function runShell(command: string, cwd: string, timeoutS: number, abort?: 
 			signal: sig,
 			timedOut,
 			aborted,
+			treeKillFailed,
 			seconds: (Date.now() - started) / 1000,
 			bounded,
 			outputFile,
@@ -772,11 +824,14 @@ function bashTool() {
 			const output = cut.text;
 			const notes: string[] = [];
 			if (run.aborted) notes.push("[command aborted]");
+			else if (run.timedOut && WINDOWS)
+				notes.push(`[timed out after ${formatSeconds(timeoutS)}: Windows stops the entire command tree, including background jobs. Retry with a larger timeout (seconds) if needed.]`);
 			else if (run.timedOut)
 				notes.push(
 					`[timed out after ${formatSeconds(timeoutS)}: the command was stopped; background jobs it started are still running. If it needs longer, run it again with a larger timeout (seconds), or in the background (nohup CMD > /tmp/NAME.log 2>&1 &) and check the log.]`,
 				);
 			else if (run.exitCode !== 0) notes.push(run.exitCode === null ? `[killed by ${run.signal}]` : `[exit code ${run.exitCode}]`);
+			if (run.treeKillFailed) notes.push("[taskkill failed. Some child processes may still be running.]");
 			if (!run.timedOut && run.seconds >= 30) notes.push(`[took ${formatSeconds(run.seconds)}]`);
 			if (run.bgJobs.length) {
 				notes.push(
@@ -886,6 +941,7 @@ export default function looper(pi: ExtensionAPI) {
 		if (!Array.isArray(guidelines)) return;
 		for (const g of LOOPER_GUIDELINES) if (!guidelines.includes(g)) guidelines.push(g);
 	});
+	if (WINDOWS) return; // The /proc registry and its controls are Linux-only.
 	pi.registerCommand("looper-jobs", {
 		description: "List background jobs left by bash calls and stop them: /looper-jobs kill <id|pid> | all",
 		getArgumentCompletions: (prefix: string) => {
