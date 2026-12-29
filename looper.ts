@@ -227,32 +227,32 @@ const signal = (pid: number, sig: NodeJS.Signals) => {
 	} catch {}
 };
 
-/** Direct children by ppid (Linux /proc); empty elsewhere. */
-function childPids(parentPid: number): number[] {
-	if (!LINUX_PROC) return [];
-	const kids: number[] = [];
+type ProcessIdentity = Pick<BgJob, "pid" | "startedTick">;
+
+/** Snapshot descendants before signalling any wrappers, which can exit and orphan their children. */
+function signalJobTrees(roots: ProcessIdentity[], sig: NodeJS.Signals): ProcessIdentity[] {
+	if (!LINUX_PROC || !roots.length) return [];
+	const children = new Map<number, ProcessIdentity[]>();
 	for (const entry of readdirSync("/proc")) {
 		if (!/^\d+$/.test(entry)) continue;
-		try {
-			const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
-			const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-			if (Number(fields[1]) === parentPid) kids.push(Number(entry)); // state ppid pgrp ...
-		} catch {}
+		const pid = Number(entry);
+		const fields = procStatFields(pid);
+		if (!fields || fields[0] === "Z") continue;
+		const ppid = Number(fields[1]);
+		const kids = children.get(ppid) ?? [];
+		kids.push({ pid, startedTick: Number(fields[19]) });
+		children.set(ppid, kids);
 	}
-	return kids;
-}
 
-/** The job plus its descendants: wrappers like `bash -c` leave grandchildren that must not be orphaned. */
-function jobTree(rootPid: number): number[] {
-	const tree = [rootPid];
-	const queue = [rootPid];
-	while (queue.length) {
-		for (const kid of childPids(queue.shift() as number)) {
-			tree.push(kid);
-			queue.push(kid);
-		}
+	const tree = new Map<number, ProcessIdentity>();
+	const queue = [...roots];
+	for (const proc of queue) {
+		if (tree.has(proc.pid) || !isSameAliveJob(proc)) continue;
+		tree.set(proc.pid, proc);
+		for (const kid of children.get(proc.pid) ?? []) queue.push(kid);
 	}
-	return tree;
+	for (const proc of tree.values()) if (isSameAliveJob(proc)) signal(proc.pid, sig);
+	return [...tree.values()];
 }
 
 /** Stop the foreground part of a command: SIGINT to the group (background jobs ignore it), then SIGKILL what is left of the foreground. */
@@ -371,9 +371,9 @@ export function gcStaleSnapshots(maxAgeMs = 24 * 3600 * 1000): void {
 }
 
 /** True while the job's process is alive, not a zombie, and the pid was not reused. */
-export function isSameAliveJob(job: BgJob): boolean {
-	const state = procState(job.pid);
-	return state !== undefined && state !== "Z" && procStartTick(job.pid) === job.startedTick;
+export function isSameAliveJob(job: ProcessIdentity): boolean {
+	const fields = procStatFields(job.pid);
+	return !!fields && fields[0] !== "Z" && Number(fields[19]) === job.startedTick;
 }
 
 /** Drop entries whose process is gone or a zombie, or whose pid was reused (starttime must match). */
@@ -942,15 +942,13 @@ export default function looper(pi: ExtensionAPI) {
 				return;
 			}
 			const jobDesc = (job: BgJob) => `pid ${job.pid}${job.cmd ? ` (${job.cmd.slice(0, 40)})` : ""}`;
-			const treeOf = (job: BgJob) => (LINUX_PROC ? jobTree(job.pid) : [job.pid]);
-			// never signal a job whose pid was reused or is already gone
-			for (const job of selected) if (!LINUX_PROC || isSameAliveJob(job)) for (const pid of treeOf(job)) signal(pid, "SIGTERM");
+			const tree = signalJobTrees(selected, "SIGTERM");
 			const deadline = Date.now() + KILL_GRACE_MS;
-			while (Date.now() < deadline && selected.some((job) => LINUX_PROC && isSameAliveJob(job))) {
+			while (Date.now() < deadline && tree.some(isSameAliveJob)) {
 				await new Promise((r) => setTimeout(r, 50));
 			}
-			// SIGKILL only the same live process: a reused pid or a zombie must not be signalled.
-			for (const job of selected) if (LINUX_PROC && isSameAliveJob(job)) for (const pid of treeOf(job)) signal(pid, "SIGKILL");
+			// Each survivor is now a root, including reparented children. Rescan for new descendants too.
+			signalJobTrees(tree.filter(isSameAliveJob), "SIGKILL");
 			await new Promise((r) => setTimeout(r, 300)); // let the kernel reap before the next prune
 			// Drop the gone entries; a job that survived SIGKILL (EPERM, D state) stays listed.
 			for (const job of selected) if (!LINUX_PROC || !isSameAliveJob(job)) removeBgJob(job.pid);

@@ -613,6 +613,32 @@ describe.skipIf(process.platform !== "linux")("background jobs", () => {
 		expect(findByCmd("sleep 49")).toBeUndefined();
 	}, 20_000);
 
+	test("kill escalates a TERM-ignoring child after its wrapper exits", async () => {
+		// The wrapper exits on TERM. Its child then belongs to a different parent, so
+		// looking up the wrapper's descendants again after the grace period misses it.
+		const res = await runBash(`
+			( (trap '' TERM INT; echo "$BASHPID" > resistant.pid; exec sleep 30) & wait ) &
+			echo "$!"
+			sleep 30 & echo "$!"
+			until [ -s resistant.pid ]; do sleep 0.01; done
+		`, { timeout: 3 });
+		const [wrapperPid, siblingPid] = res.structuredContent.output.trim().split("\n").map(Number);
+		const childPid = Number(readFileSync(join(workdir, "resistant.pid"), "utf8"));
+		const jobs = loadBgJobs();
+		const child = jobs.find((job) => job.pid === childPid)!;
+		const sibling = jobs.find((job) => job.pid === siblingPid)!;
+		expect(child).toBeDefined();
+		expect(sibling).toBeDefined();
+		try {
+			await commands["looper-jobs"].handler(`kill ${wrapperPid}`, { ui: fakeUi([]) });
+			expect(isSameAliveJob(child)).toBe(false);
+			expect(isSameAliveJob(sibling)).toBe(true); // same process group, outside the selected tree
+		} finally {
+			for (const job of [child, sibling]) if (isSameAliveJob(job)) process.kill(job.pid, "SIGKILL");
+			rmSync(join(workdir, "resistant.pid"), { force: true });
+		}
+	}, 15_000);
+
 	test("kill never signals a job whose pid was reused (stale startedTick)", async () => {
 		// a live victim process + a registry entry pointing at it with the WRONG startedTick:
 		// the guard must refuse to signal it and prune the stale entry instead
