@@ -793,12 +793,17 @@ function readTool(cwd: string) {
 			// honor a cwd that changed since registration (the base captures its cwd at creation)
 			const tool = ctx?.cwd && ctx.cwd !== cwd ? createReadToolDefinition(ctx.cwd) : base;
 			const result = await tool.execute(id, params, abort, onUpdate, ctx);
-			const content = result.content.map((block: any) =>
-				block.type === "text" && block.text.startsWith("Read image file [")
-					? { ...block, text: block.text.replace(/^Read image file \[/, `Image ${params.path} [`) }
-					: block,
+			// Pi returns a string for text files, even if they start with an image header.
+			const image = result.structuredContent;
+			if (!image || typeof image !== "object" || !("type" in image) || image.type !== "image") return result;
+			// Only Pi's unnamed header needs a path. Keep any resize hints after it.
+			const header = `Read image file [${image.mimeType}]`;
+			if (typeof image.note !== "string" || (image.note !== header && !image.note.startsWith(`${header}\n`))) return result;
+			const note = `Image ${params.path} [${image.mimeType}]${image.note.slice(header.length)}`;
+			const content = result.content.map((block) =>
+				block.type === "text" && block.text === image.note ? { ...block, text: note } : block,
 			);
-			return { ...result, content };
+			return { ...result, content, structuredContent: { ...image, note } };
 		},
 	};
 }

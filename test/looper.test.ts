@@ -32,7 +32,13 @@ function fakeBase(name: string, cwd?: string) {
 		async execute(_id: string, params: any) {
 			if (name === "read") {
 				const isImage = typeof params?.path === "string" && /\.(png|jpe?g|gif|webp|bmp)$/i.test(params.path);
-				return { content: [{ type: "text", text: isImage ? "Read image file [image/png]" : "plain text content" }], details: {}, isError: false };
+				if (isImage) {
+					const image = { type: "image", mimeType: "image/png", data: "aW1hZ2U=" };
+					const note = params.path === "[named].png" ? "Read image file [named].png [image/png]" : "Read image file [image/png]\n[resize hint]";
+					return { content: [{ type: "text", text: note }, image], structuredContent: { ...image, note }, details: undefined };
+				}
+				const text = params.path === "notes.txt" ? "Read image file [image/png]\nTranscript" : "plain text content";
+				return { content: [{ type: "text", text }], structuredContent: text, details: undefined };
 			}
 			if (name === "edit") {
 				const filler = "- removed line\n+ added line\n".repeat(150); // > EDIT_SNIPPET_CHARS, exercises the diff cap
@@ -383,9 +389,24 @@ describe("bash execution", () => {
 });
 
 describe("read/edit/write wrapping", () => {
-	test("read names the image file in the result", async () => {
-		const res = await tools.read.execute("id", { path: "/app/chart.png" }, undefined, undefined, { cwd: workdir });
-		expect(res.content[0].text).toBe("Image /app/chart.png [image/png]");
+	test("read names the image literally in both notes and keeps hints and image data", async () => {
+		const res = await tools.read.execute("id", { path: "/app/$&.png" }, undefined, undefined, { cwd: workdir });
+		const note = "Image /app/$&.png [image/png]\n[resize hint]";
+		expect(res.content[0].text).toBe(note);
+		expect(res.content[1]).toEqual({ type: "image", mimeType: "image/png", data: "aW1hZ2U=" });
+		expect(res.structuredContent).toEqual({ ...res.content[1], note });
+	});
+
+	test("read preserves a transcript that starts with Pi's image header", async () => {
+		const res = await tools.read.execute("id", { path: "notes.txt" }, undefined, undefined, { cwd: workdir });
+		expect(res.content[0].text).toBe("Read image file [image/png]\nTranscript");
+		expect(res.structuredContent).toBe(res.content[0].text);
+	});
+
+	test("read keeps Pi's already named image notes", async () => {
+		const res = await tools.read.execute("id", { path: "[named].png" }, undefined, undefined, { cwd: workdir });
+		expect(res.content[0].text).toBe("Read image file [named].png [image/png]");
+		expect(res.structuredContent.note).toBe(res.content[0].text);
 	});
 
 	test("read leaves non-image text untouched", async () => {
