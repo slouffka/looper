@@ -51,7 +51,15 @@ function fakeBase(name: string, cwd?: string) {
 
 mock.module("@earendil-works/pi-coding-agent", () => ({
 	createReadToolDefinition: (cwd: string) => fakeBase("read", cwd),
-	createEditToolDefinition: (cwd: string) => fakeBase("edit", cwd),
+	createEditToolDefinition: (cwd: string) => ({
+		...fakeBase("edit", cwd),
+		// Pi appends a legacy top-level replacement to the recognized edits array.
+		prepareArguments(args: any) {
+			if (typeof args?.oldText !== "string" || typeof args.newText !== "string") return args;
+			const { oldText, newText, edits, ...rest } = args;
+			return { ...rest, edits: [...(Array.isArray(edits) ? edits : []), { oldText, newText }] };
+		},
+	}),
 	createWriteToolDefinition: (cwd: string) => fakeBase("write", cwd),
 }));
 mock.module("typebox", () => ({ Type: typeStub }));
@@ -166,6 +174,32 @@ describe("argument handling", () => {
 
 	test("bash rejects invalid timeout in execute", async () => {
 		await expect(runBash("echo hi", { timeout: -3 })).rejects.toThrow(/Invalid timeout -3/);
+	});
+
+	test("edit resolves aliases in singleton and JSON-encoded edits", () => {
+		const item = { old_string: "alpha", new_str: "" };
+		for (const edits of [item, JSON.stringify(item), JSON.stringify([item])]) {
+			expect(tools.edit.prepareArguments({ file: "a.txt", edits })).toEqual({
+				path: "a.txt",
+				edits: [{ oldText: "alpha", newText: "" }],
+			});
+		}
+		expect(item).toEqual({ old_string: "alpha", new_str: "" });
+	});
+
+	test("edit keeps the nested replacement when Pi appends a top-level edit", () => {
+		const args = { path: "a.txt", old_string: "alpha", new_string: "x", edits: { old_string: "beta", new_string: "y" } };
+		expect(tools.edit.prepareArguments(args)).toEqual({
+			path: "a.txt",
+			edits: [{ oldText: "beta", newText: "y" }, { oldText: "alpha", newText: "x" }],
+		});
+	});
+
+	test("edit rejects malformed lists before Pi can apply only the top-level edit", () => {
+		for (const edits of ["[{", "null", 7]) {
+			expect(() => tools.edit.prepareArguments({ path: "a.txt", edits, old: "a", new: "b" })).toThrow(/edits/);
+		}
+		expect(() => tools.edit.prepareArguments({ edits: "[{" })).toThrow(/missing required argument "path".*edit takes:/);
 	});
 
 	test("read/edit/write accept aliases and report missing arguments", () => {

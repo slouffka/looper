@@ -116,6 +116,21 @@ function requireArgs(tool: string, args: unknown, params: Record<string, string>
 const PATH_ALIASES = { file_path: "path", filePath: "path", filename: "path", file: "path", absolute_path: "path" };
 const EDIT_ALIASES = { old_string: "oldText", new_string: "newText", old_str: "oldText", new_str: "newText", old: "oldText", new: "newText" };
 
+// Pi accepts singleton and JSON-encoded edits. Normalize before it merges a top-level
+// replacement, otherwise an unrecognized edits value can be silently discarded.
+function normalizeEdits(edits: unknown): unknown[] {
+	if (typeof edits === "string") {
+		try {
+			edits = JSON.parse(edits);
+		} catch {
+			// Report invalid JSON together with other unsupported shapes below.
+		}
+	}
+	if (Array.isArray(edits)) return edits.map((edit) => alias(edit, EDIT_ALIASES));
+	if (edits && typeof edits === "object") return [alias(edits, EDIT_ALIASES)];
+	throw new Error('edit: invalid "edits". Expected a replacement {oldText, newText} or a list of replacements.');
+}
+
 // ---------------------------------------------------------------------------------------------
 // Output shaping
 // ---------------------------------------------------------------------------------------------
@@ -819,9 +834,8 @@ function editTool(cwd: string) {
 		description:
 			"Edit one file by exact text replacement. Each edits[].oldText must match exactly once in the original file (keep it small but unique); edits must not overlap. Put all changes to one file in a single call. The result shows the changed lines.",
 		prepareArguments: (args: unknown) => {
-			let out = alias(args, PATH_ALIASES) as Record<string, any>;
-			out = alias(out, EDIT_ALIASES);
-			if (Array.isArray(out?.edits)) out.edits = out.edits.map((e: unknown) => alias(e, EDIT_ALIASES));
+			const out = alias(args, { ...PATH_ALIASES, ...EDIT_ALIASES }) as Record<string, unknown>;
+			if (out?.path !== undefined && out.edits !== undefined) out.edits = normalizeEdits(out.edits);
 			const prepared = base.prepareArguments ? base.prepareArguments(out) : out;
 			return requireArgs("edit", prepared, { path: "string", edits: "list of {oldText, newText}" }, ["path", "edits"]);
 		},
