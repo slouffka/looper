@@ -289,6 +289,22 @@ describe("bash execution", () => {
 		expect(res.content[0].text).toContain("[command aborted]");
 	});
 
+	test("a cancellation before launch cannot run the command", async () => {
+		const marker = join(workdir, "should-not-exist");
+		for (const beforeCall of [true, false]) {
+			const ac = new AbortController();
+			const reason = new Error("cancelled before launch");
+			if (beforeCall) ac.abort(reason);
+			const pending = runBash("echo ran > should-not-exist", {
+				signal: ac.signal,
+				// Pi can cancel synchronously during the initial empty update, too.
+				onUpdate: () => ac.abort(reason),
+			});
+			await expect(pending).rejects.toThrow(reason);
+			expect(existsSync(marker)).toBe(false);
+		}
+	});
+
 	test("streams live tail updates while the command runs", async () => {
 		const updates: Array<{ at: number; text: string; streaming: boolean | undefined }> = [];
 		const started = Date.now();

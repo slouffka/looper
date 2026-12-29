@@ -749,6 +749,9 @@ function bashTool() {
 				onUpdate({ content: [], details: undefined });
 				onStream = (tailText) => onUpdate({ content: [{ type: "text", text: tailText }], details: { streaming: true } });
 			}
+			// Abort events are not replayed to runShell's listener. Check after the initial update,
+			// which may itself cancel the call, before creating a log or starting any process.
+			abort?.throwIfAborted();
 			const run = await runShell(params.command, cwd, timeoutS, abort, onStream);
 			let fullPath: string | undefined;
 			try {
