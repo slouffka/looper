@@ -56,11 +56,9 @@ const STREAM_UPDATE_MS = 100; // live-view throttle for bash output, same as Pi'
 const STREAM_READ_CHUNK = 1_048_576; // max bytes drained from the output file per poll
 // Bounded final read: the output file is streamed and collapsed line by line; only the slices the
 // final result can keep are held in memory — the first HEAD_KEEP and the last TAIL_KEEP collapsed
-// chars — however large the file is. A pending line is capped too (newline-free giants keep their
-// tail, which is all a collapse can use anyway).
+// chars — however large the file or any single line is.
 const HEAD_KEEP = Math.floor(MAX_OUTPUT_CHARS / 3) + 2;
 const TAIL_KEEP = MAX_OUTPUT_CHARS - Math.floor(MAX_OUTPUT_CHARS / 3) + 2;
-const LINE_CAP = 4 * 1024 * 1024;
 // Beyond this size the exact-count pass (one full stream, needed for "lines X-Y of Z") is not
 // worth its time: byte-level head/tail slices and an approximate size marker instead.
 const FAST_PATH_BYTES = 64 * 1024 * 1024;
@@ -427,13 +425,6 @@ function humanBytes(n: number): string {
 	return `${v >= 10 || u === 0 ? Math.round(v) : v.toFixed(1)} ${units[u]}`;
 }
 
-/** Collapse one line the way a terminal shows it: the last non-empty carriage-return frame wins. */
-function collapseLine(line: string): string {
-	let out = "";
-	for (const frame of line.split("\r")) if (frame !== "") out = frame;
-	return out;
-}
-
 /**
  * Bounded read of the output file: stream it in chunks, collapse CRs line by line, keep only the
  * head/tail slices the final result can use, and count exactly. The whole file is never held in
@@ -447,48 +438,47 @@ function collectOutput(outputFile: string): BoundedOutput {
 	const chunk = Buffer.alloc(STREAM_READ_CHUNK);
 	let head = "";
 	let tail = "";
-	let pend = ""; // unclosed line so far (CR frames included), bounded by LINE_CAP
-	let pendingCR = false; // previous chunk ended with \r (may turn out to be \r\n)
 	let totalChars = 0;
 	let totalLines = 0;
-	let dropped = 0; // characters cut from an overlong pending line
+	// Keep the state at the last newline so a new CR frame can replace even a huge line.
+	// The head is a prefix, so its old length is enough to restore it.
+	let lineStart = 0;
+	let tailAtLineStart = "";
+	let pendingCR = false;
 	const absorb = (s: string) => {
+		if (!s) return;
 		if (head.length < HEAD_KEEP) head += s.slice(0, HEAD_KEEP - head.length);
 		tail = (tail + s).slice(-TAIL_KEEP); // rolling tail: newest content stays at the end
-	};
-	const flush = (line: string, newline: boolean) => {
-		const emitted = newline ? `${line}\n` : line;
-		if (emitted === "") return;
-		totalChars += emitted.length;
-		totalLines += 1; // a file ending mid-line still has a last line (countLines semantics)
-		absorb(emitted);
+		totalChars += s.length;
 	};
 	const feed = (text: string) => {
-		if (pendingCR) {
-			pendingCR = false;
-			if (text.startsWith("\n")) {
-				// \r\n is one newline: the pending line ends here
-				flush(collapseLine(pend), true);
-				pend = "";
-				text = text.slice(1);
-			} else {
-				text = `\r${text}`; // lone \r: a frame boundary inside the pending line
+		let start = 0;
+		while (start < text.length) {
+			const cr = text.indexOf("\r", start);
+			const end = cr === -1 ? text.length : cr;
+			const part = text.slice(start, end);
+			// CRLF and empty frames keep the previous frame, even across chunk boundaries.
+			if (pendingCR && part && !part.startsWith("\n")) {
+				head = head.slice(0, lineStart);
+				tail = tailAtLineStart;
+				totalChars = lineStart;
 			}
-		}
-		if (text.endsWith("\r")) {
-			text = text.slice(0, -1);
-			pendingCR = true;
-		}
-		const parts = text.split("\n");
-		const rest = parts.pop() as string; // unclosed tail of the last line
-		for (const part of parts) {
-			flush(collapseLine(pend + part), true);
-			pend = "";
-		}
-		pend += rest;
-		if (pend.length > LINE_CAP) {
-			dropped += pend.length - LINE_CAP;
-			pend = pend.slice(-LINE_CAP); // keep the tail: a collapse can only use the last frame
+			// Batch complete lines together. Only the last, unfinished line can still change.
+			let cut = 0;
+			for (let nl = part.indexOf("\n"); nl !== -1; nl = part.indexOf("\n", cut)) {
+				totalLines++;
+				cut = nl + 1;
+			}
+			if (cut) {
+				absorb(part.slice(0, cut));
+				lineStart = totalChars;
+				tailAtLineStart = tail;
+			}
+			// Skip superseded progress frames without copying the rolling tail for each one.
+			pendingCR = cr !== -1;
+			start = end;
+			while (text[start] === "\r") start++;
+			if (start === text.length || text[start] === "\n") absorb(part.slice(cut));
 		}
 	};
 	try {
@@ -506,14 +496,13 @@ function collectOutput(outputFile: string): BoundedOutput {
 	} finally {
 		closeSync(fd);
 	}
-	flush(collapseLine(pend), false); // the file may end mid-line
-	return { head, tail, totalChars: totalChars + dropped, totalLines, exact: true };
+	if (totalChars > lineStart) totalLines++; // the file ended mid-line
+	return { head, tail, totalChars, totalLines, exact: true };
 }
 
 /**
- * Fast path for huge outputs: no full pass just for exact counts. Byte-level head/tail slices,
- * cut on line boundaries (ASCII \n cannot occur inside a multi-byte sequence, so the slices are
- * always character-aligned), approximate size marker.
+ * Fast path for huge outputs: decode two byte windows without splitting UTF-8 characters.
+ * Align to lines once, when the final character budgets are known.
  */
 function collectOutputFast(outputFile: string, size: number): BoundedOutput {
 	const fd = openSync(outputFile, "r");
@@ -534,12 +523,11 @@ function collectOutputFast(outputFile: string, size: number): BoundedOutput {
 			if (n <= 0) break;
 			tgot += n;
 		}
-		let head = headBuf.toString("utf8", 0, got);
-		let tail = tailBuf.toString("utf8", 0, tgot);
-		const h = head.lastIndexOf("\n");
-		if (h >= 0) head = head.slice(0, h + 1); // head ends on a line boundary
-		const t = tail.indexOf("\n");
-		if (t >= 0) tail = tail.slice(t + 1); // tail starts on a line boundary
+		// Leave an incomplete final character buffered, and skip initial continuation bytes.
+		const head = new TextDecoder().decode(headBuf.subarray(0, got), { stream: true });
+		let start = 0;
+		while (start < tgot && (tailBuf[start] & 0xc0) === 0x80) start++;
+		const tail = tailBuf.toString("utf8", start, tgot);
 		return { head, tail, totalChars: size, totalLines: 0, exact: false };
 	} finally {
 		closeSync(fd);
@@ -555,18 +543,18 @@ export function assembleBoundedOutput(b: BoundedOutput, fullPath?: string): { te
 	const headBudget = Math.floor(limit / 3);
 	const tailBudget = limit - headBudget;
 	if (!b.exact) {
-		// fast path: pieces are already line-aligned; cap them to the budgets
-		let headPortion = b.head;
-		if (headPortion.length > headBudget) {
-			headPortion = headPortion.slice(0, headBudget);
-			const i = headPortion.lastIndexOf("\n");
-			if (i >= 0) headPortion = headPortion.slice(0, i + 1);
-		}
-		let tailPortion = b.tail;
-		if (tailPortion.length > tailBudget) {
-			tailPortion = tailPortion.slice(-tailBudget);
-			const i = tailPortion.indexOf("\n");
-			if (i >= 0) tailPortion = tailPortion.slice(i + 1);
+		// As on the exact path, keep a partial line if aligning would discard most of a
+		// window. In particular a single final newline must not erase the entire tail.
+		let headPortion = b.head.slice(0, headBudget);
+		const h = headPortion.lastIndexOf("\n");
+		if (h >= headPortion.length / 2) headPortion = headPortion.slice(0, h + 1);
+		else if (/[\uD800-\uDBFF]$/.test(headPortion)) headPortion = headPortion.slice(0, -1);
+		let tailPortion = b.tail.slice(-tailBudget);
+		const t = tailPortion.indexOf("\n");
+		if (t >= 0 && t < tailPortion.length / 2) {
+			tailPortion = tailPortion.slice(t + 1);
+		} else if (/^[\uDC00-\uDFFF]/.test(tailPortion)) {
+			tailPortion = tailPortion.slice(1);
 		}
 		const where = fullPath
 			? ` Full output: ${fullPath}. Search it with grep -n PATTERN ${fullPath}, or print a range with sed -n 'START,ENDp' ${fullPath}.`
