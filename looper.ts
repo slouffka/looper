@@ -361,7 +361,8 @@ export function gcStaleSnapshots(maxAgeMs = 24 * 3600 * 1000): void {
 	try {
 		const cutoff = Date.now() - maxAgeMs;
 		for (const entry of readdirSync(OUTPUT_DIR)) {
-			if (!entry.endsWith(".full.log")) continue;
+			// LOOPER_OUTPUT_DIR may also contain logs from other applications.
+			if (!/^run-\d+-\d+\.full\.log$/.test(entry)) continue;
 			const stale = join(OUTPUT_DIR, entry);
 			try {
 				if (statSync(stale).mtimeMs < cutoff) unlinkSync(stale);

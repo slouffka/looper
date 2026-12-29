@@ -670,19 +670,18 @@ describe.skipIf(process.platform !== "linux")("background jobs", () => {
 	test("gcStaleSnapshots removes only old .full.log files", () => {
 		const dir = process.env.LOOPER_OUTPUT_DIR as string;
 		mkdirSync(dir, { recursive: true });
-		const stale = join(dir, "old.full.log");
-		const fresh = join(dir, "fresh.full.log");
-		const plain = join(dir, "run-1.log");
-		writeFileSync(stale, "x");
-		writeFileSync(fresh, "x");
-		writeFileSync(plain, "x");
+		const stale = join(dir, "run-123-45.full.log");
+		const fresh = join(dir, "run-123-46.full.log");
+		const keep = ["run-123-47.log", "server.full.log", "run-backup-1.full.log", "app-run-123-45.full.log"];
 		const twoDaysAgo = new Date(Date.now() - 48 * 3600 * 1000);
-		utimesSync(stale, twoDaysAgo, twoDaysAgo);
+		writeFileSync(fresh, "x");
+		for (const path of [stale, ...keep.map((file) => join(dir, file))]) {
+			writeFileSync(path, "x");
+			utimesSync(path, twoDaysAgo, twoDaysAgo);
+		}
 		gcStaleSnapshots(24 * 3600 * 1000);
 		expect(existsSync(stale)).toBe(false);
 		expect(existsSync(fresh)).toBe(true);
-		expect(existsSync(plain)).toBe(true); // not a snapshot: untouched
-		rmSync(fresh, { force: true });
-		rmSync(plain, { force: true });
+		for (const file of keep) expect(readFileSync(join(dir, file), "utf8")).toBe("x");
 	});
 });
